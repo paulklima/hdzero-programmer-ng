@@ -87,9 +87,11 @@ Files are named `hdzero-<vtx|monitor>-chip<N>-<JEDEC>.bin`, and the CRC32 is pri
 files are never overwritten without `--force`. When run via `sudo`, the files are handed back to
 the calling user.
 
-Speed: SPI data goes out in batches of 32 packets per USB write, with replies read in parallel (as
-WCH's driver does). Each 31-byte reply is still its own USB transfer, so expect roughly tens of
-KiB/s to a few hundred. A 16 MiB Monitor chip takes minutes.
+Speed: about **120 KiB/s**, set by the CH341A's ~1 MHz SPI clock (measured; queueing more
+USB reads doesn't help). 1 MiB takes 8.6 s, a 16 MiB Monitor chip 2 min 17 s.
+
+USB backend: `nusb` (pure Rust, default) or `--backend rusb` (libusb). Both give identical data
+and speed.
 
 ## Flash VTX firmware
 

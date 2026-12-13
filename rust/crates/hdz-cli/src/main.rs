@@ -18,9 +18,9 @@ type Dev = Ch341<Box<dyn Transport>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum Backend {
-    /// libusb, one blocking read at a time (~119 KiB/s)
+    /// libusb, one blocking read at a time
     Rusb,
-    /// pure-Rust nusb with queued reads
+    /// pure-Rust nusb with queued reads (default; same speed, no libusb needed)
     Nusb,
 }
 
@@ -52,7 +52,7 @@ struct Cli {
     no_log: bool,
 
     /// USB backend
-    #[arg(long, global = true, value_enum, default_value_t = Backend::Rusb)]
+    #[arg(long, global = true, value_enum, default_value_t = Backend::Nusb)]
     backend: Backend,
 
     /// nusb backend: number of USB reads kept queued

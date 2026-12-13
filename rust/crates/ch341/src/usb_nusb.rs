@@ -1,9 +1,9 @@
-//! Native USB backend via `nusb` (pure Rust), with queued IN transfers.
+//! Native USB backend via `nusb` (pure Rust, no libusb), with queued IN transfers.
 //!
-//! Every CH341 reply arrives as a short (≤ 31-byte) packet, which ends a USB transfer. With one
-//! blocking read at a time (the `rusb` backend) the host has to resubmit after every packet, which
-//! caps reads at ~3,900 transfers/s (~119 KiB/s). Here several 32-byte reads stay queued in the
-//! kernel all the time, so the next packet can be received immediately.
+//! Measured on hardware (2026-12-13): queueing reads does **not** make the CH341 faster. Reads
+//! run at ~120 KiB/s with any queue depth (1..64), the same as the blocking rusb backend: one
+//! 31-byte SPI packet takes ~252 µs, i.e. the CH341A clocks SPI at roughly 1 MHz. The queue is
+//! kept because it costs nothing and removes host-side latency from the picture.
 
 use std::time::Duration;
 
