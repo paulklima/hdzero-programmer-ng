@@ -33,10 +33,28 @@ impl UsbTransport {
         // Detaches e.g. WCH's ch34x_pis if it is bound. Not supported on every platform.
         let _ = handle.set_auto_detach_kernel_driver(true);
         handle.claim_interface(INTERFACE).map_err(map_err)?;
-        Ok(Self {
+        let transport = Self {
             handle,
             timeout: Duration::from_secs(1),
-        })
+        };
+        transport.drain_stale_replies();
+        Ok(transport)
+    }
+
+    /// Discard reply data left in the CH341 by an interrupted previous run (e.g. Ctrl-C during a
+    /// dump). While unread replies are pending, the CH341 stops accepting new commands, and the
+    /// next run times out.
+    fn drain_stale_replies(&self) {
+        let mut buf = [0u8; crate::protocol::PACKET_LEN];
+        for _ in 0..4096 {
+            match self
+                .handle
+                .read_bulk(EP_IN, &mut buf, Duration::from_millis(20))
+            {
+                Ok(n) if n > 0 => continue,
+                _ => break, // timeout / empty: nothing left
+            }
+        }
     }
 
     pub fn set_timeout(&mut self, timeout: Duration) {
