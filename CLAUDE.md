@@ -12,7 +12,7 @@ the HDZero Radio (USB serial: AT commands, XMODEM, esptool).
 | Path | Content |
 |---|---|
 | repo root | Python/tkinter tool: official upstream code + our fixes |
-| `rust/` | planned Rust CLI/GUI (binary releases) |
+| `rust/` | Rust workspace (`ch341`, `hdzero-core`, `hdz` CLI); see `rust/README.md` |
 | `web/` | planned WebUSB / Web Serial flasher (Rust core via WASM) |
 | `docs/ANALYSIS.md` | **read first**: device protocols, upstream bugs, fork landscape, Rust/web evaluation |
 
@@ -20,10 +20,19 @@ the HDZero Radio (USB serial: AT commands, XMODEM, esptool).
 `libch347.so`, the `ch34x_pis` kernel driver submodule, a VTX flash dump (`dump.bin`) and a git
 bundle of its history. Use it as a reference only; never copy code from it into the repo.
 
+## Branching: git-flow
+
+- `main`: releases only (merged from `release/*` or `hotfix/*`, tagged). `develop`: integration.
+- Work happens on `feature/<name>` (from `develop`), `bugfix/<name>`, `release/<version>`,
+  `hotfix/<version>`. The `gitflow.*` keys are set in the local git config, so the `git flow` CLI
+  works too.
+- Upstream syncs: merge `upstream/main` on a `feature/upstream-sync-<sha>` branch into `develop`.
+- Pushing is done by the user on the host (the sandbox has no SSH key); committing locally is fine.
+
 ## Upstream policy
 
-- Remote `upstream` = hd-zero/hdzero-programmer. **Merge** `upstream/main` into `main`; never rebase
-  or rewrite upstream history.
+- Remote `upstream` = hd-zero/hdzero-programmer. **Merge** `upstream/main` (via `develop`, see
+  above); never rebase or rewrite upstream history.
 - Keep the diff in upstream's Python files small so merges stay easy. Prefer new modules and
   minimal hooks over restructuring upstream files.
 - The FiorixF1 fork is deliberately **not** a base. Its ideas (Linux support, CRC-based detect)
