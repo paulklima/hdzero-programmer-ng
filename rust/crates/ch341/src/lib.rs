@@ -141,6 +141,13 @@ impl<T: Transport> Ch341<T> {
         self.send(&set_stream_packet(mode))
     }
 
+    /// Release all SPI chip selects. Call once after opening: if a previous run was killed
+    /// mid-transfer, CS is still asserted and the flash chip is still inside the old command
+    /// (e.g. a READ), so the next command would be misread as data.
+    pub fn release_cs(&mut self) -> Result<(), Error> {
+        self.send(&cs_deassert_packet())
+    }
+
     /// Full-duplex SPI transfer on CS0, MSB-first. `buf` is sent and replaced by the bytes read.
     pub fn spi_transfer(&mut self, buf: &mut [u8]) -> Result<(), Error> {
         self.send(&cs_assert_packet())?;

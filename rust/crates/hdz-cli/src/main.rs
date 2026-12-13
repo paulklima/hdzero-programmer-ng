@@ -215,6 +215,8 @@ fn open(verbose: bool) -> anyhow::Result<Dev> {
         eprintln!("{line}");
         runlog::write_line(line);
     });
+    // End any SPI command left open by an interrupted previous run.
+    dev.release_cs().context("resetting chip select")?;
     Ok(dev)
 }
 
