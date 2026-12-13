@@ -3,8 +3,14 @@
 //! Enough for HDZero release assets (e.g. a VTX zip holding a single `HDZERO_TX.bin`), without
 //! pulling a full archive crate into the core (which also has to build for WASM).
 
+/// Largest entry we extract. Firmware files are well below this; the cap stops a malicious
+/// size field (or deflate bomb) from making us allocate gigabytes.
+pub const MAX_ENTRY: usize = 32 << 20;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ZipError {
+    #[error("zip entry is too large ({0} bytes)")]
+    TooLarge(usize),
     #[error("not a zip file (no end-of-central-directory record)")]
     NotZip,
     #[error("zip file is truncated or corrupt")]
@@ -19,14 +25,19 @@ pub enum ZipError {
     Crc(String),
 }
 
+/// `a + b` that fails as "corrupt" instead of overflowing (32-bit targets such as wasm32).
+fn add(a: usize, b: usize) -> Result<usize, ZipError> {
+    a.checked_add(b).ok_or(ZipError::Corrupt)
+}
+
 fn u16_at(d: &[u8], i: usize) -> Result<u16, ZipError> {
-    d.get(i..i + 2)
+    d.get(i..add(i, 2)?)
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .ok_or(ZipError::Corrupt)
 }
 
 fn u32_at(d: &[u8], i: usize) -> Result<u32, ZipError> {
-    d.get(i..i + 4)
+    d.get(i..add(i, 4)?)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .ok_or(ZipError::Corrupt)
 }
@@ -59,22 +70,22 @@ fn entries(data: &[u8]) -> Result<Vec<Entry>, ZipError> {
         if u32_at(data, p)? != 0x0201_4B50 {
             return Err(ZipError::Corrupt);
         }
-        let name_len = u16_at(data, p + 28)? as usize;
-        let extra_len = u16_at(data, p + 30)? as usize;
-        let comment_len = u16_at(data, p + 32)? as usize;
+        let name_len = u16_at(data, add(p, 28)?)? as usize;
+        let extra_len = u16_at(data, add(p, 30)?)? as usize;
+        let comment_len = u16_at(data, add(p, 32)?)? as usize;
         let name = data
-            .get(p + 46..p + 46 + name_len)
+            .get(add(p, 46)?..add(add(p, 46)?, name_len)?)
             .ok_or(ZipError::Corrupt)?;
         out.push(Entry {
             name: String::from_utf8_lossy(name).into_owned(),
-            flags: u16_at(data, p + 8)?,
-            method: u16_at(data, p + 10)?,
-            crc: u32_at(data, p + 16)?,
-            csize: u32_at(data, p + 20)? as usize,
-            usize_: u32_at(data, p + 24)? as usize,
-            local_offset: u32_at(data, p + 42)? as usize,
+            flags: u16_at(data, add(p, 8)?)?,
+            method: u16_at(data, add(p, 10)?)?,
+            crc: u32_at(data, add(p, 16)?)?,
+            csize: u32_at(data, add(p, 20)?)? as usize,
+            usize_: u32_at(data, add(p, 24)?)? as usize,
+            local_offset: u32_at(data, add(p, 42)?)? as usize,
         });
-        p += 46 + name_len + extra_len + comment_len;
+        p = add(add(add(add(p, 46)?, name_len)?, extra_len)?, comment_len)?;
     }
     Ok(out)
 }
@@ -101,8 +112,15 @@ pub fn extract(data: &[u8], name: &str) -> Result<Vec<u8>, ZipError> {
     if u32_at(data, lo)? != 0x0403_4B50 {
         return Err(ZipError::Corrupt);
     }
-    let start = lo + 30 + u16_at(data, lo + 26)? as usize + u16_at(data, lo + 28)? as usize;
-    let comp = data.get(start..start + e.csize).ok_or(ZipError::Corrupt)?;
+    let name_len = u16_at(data, add(lo, 26)?)? as usize;
+    let extra_len = u16_at(data, add(lo, 28)?)? as usize;
+    let start = add(add(add(lo, 30)?, name_len)?, extra_len)?;
+    let comp = data
+        .get(start..add(start, e.csize)?)
+        .ok_or(ZipError::Corrupt)?;
+    if e.usize_ > MAX_ENTRY {
+        return Err(ZipError::TooLarge(e.usize_));
+    }
     let out = match e.method {
         0 => comp.to_vec(),
         8 => miniz_oxide::inflate::decompress_to_vec_with_limit(comp, e.usize_)
@@ -182,5 +200,19 @@ pub(crate) mod tests {
         bad[30 + 5] ^= 0xFF; // flip a data byte
         assert_eq!(extract(&bad, "a.bin"), Err(ZipError::Crc("a.bin".into())));
         assert_eq!(extract(b"nope", "a.bin"), Err(ZipError::NotZip));
+    }
+
+    #[test]
+    fn hostile_sizes_are_rejected_without_huge_allocations() {
+        // Claimed uncompressed size of 3 GiB: refused before inflating.
+        let mut z = make_zip("a.bin", b"hello", true);
+        let cd = z.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+        z[cd + 24..cd + 28].copy_from_slice(&(3u32 << 30).to_le_bytes());
+        assert_eq!(extract(&z, "a.bin"), Err(ZipError::TooLarge(3 << 30)));
+        // Central directory offset pointing far beyond the file: corrupt, no panic.
+        let mut z = make_zip("a.bin", b"hello", false);
+        let eocd = z.len() - 22;
+        z[eocd + 16..eocd + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(extract(&z, "a.bin"), Err(ZipError::Corrupt));
     }
 }

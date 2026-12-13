@@ -1,7 +1,7 @@
 //! Run log: console output is mirrored into a log file, each line prefixed with the time since
 //! program start, so whole runs (including timings) can be reviewed without copying the terminal.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -20,15 +20,13 @@ pub fn elapsed() -> f64 {
     start().elapsed().as_secs_f64()
 }
 
-/// Create `<dir>/<UTC timestamp>-<command>.log` and mirror all further output into it.
+/// Create `<dir>/<UTC timestamp>-<command>.log` (`-2`, `-3`, ... if two runs start in the same
+/// second) and mirror all further output into it.
 pub fn init(dir: &Path, command: &str) -> std::io::Result<PathBuf> {
-    ensure_dir(dir)?;
+    crate::safefs::ensure_dir(dir)?;
     let (y, mo, d, h, mi, s) = utc_now();
-    let path = dir.join(format!(
-        "{y:04}-{mo:02}-{d:02}T{h:02}-{mi:02}-{s:02}Z-{command}.log"
-    ));
-    let file = File::create(&path)?;
-    give_to_sudo_user(&path);
+    let stem = format!("{y:04}-{mo:02}-{d:02}T{h:02}-{mi:02}-{s:02}Z-{command}");
+    let (path, file) = crate::safefs::create_unique(dir, &stem, "log")?;
     *FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
     Ok(path)
 }
@@ -65,32 +63,6 @@ macro_rules! errln {
 
 pub(crate) use errln;
 pub(crate) use out;
-
-/// Create `dir` and any missing parents; hand newly created ones back to the sudo user.
-pub fn ensure_dir(dir: &Path) -> std::io::Result<()> {
-    if dir.as_os_str().is_empty() || dir.exists() {
-        return Ok(());
-    }
-    if let Some(parent) = dir.parent() {
-        ensure_dir(parent)?;
-    }
-    fs::create_dir(dir)?;
-    give_to_sudo_user(dir);
-    Ok(())
-}
-
-/// When run via `sudo`, hand a created file/dir back to the calling user instead of root.
-pub fn give_to_sudo_user(path: &Path) {
-    #[cfg(unix)]
-    {
-        let id = |var| std::env::var(var).ok().and_then(|v| v.parse::<u32>().ok());
-        if let (Some(uid), Some(gid)) = (id("SUDO_UID"), id("SUDO_GID")) {
-            let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
 
 /// Current UTC time as (year, month, day, hour, minute, second).
 pub fn utc_now() -> (i64, u32, u32, u32, u32, u32) {

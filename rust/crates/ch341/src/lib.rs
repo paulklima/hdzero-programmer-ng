@@ -28,6 +28,10 @@ pub enum Error {
     ShortWrite { written: usize, expected: usize },
     #[error("short read: got {got} of {expected} bytes")]
     ShortRead { got: usize, expected: usize },
+    #[error("CH341 reply stream out of sync: {extra} unexpected byte(s) in a reply packet")]
+    Desync { extra: usize },
+    #[error("USB endpoint stuck after a cancelled transfer; unplug and replug the adapter")]
+    Stuck,
     #[error("transport error: {0}")]
     Transport(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
@@ -55,9 +59,13 @@ pub trait Transport {
         }
         fill_from(|b| self.read(b), inbuf)
     }
+
+    /// Bring the reply stream back in sync after a failed transfer: discard replies that are
+    /// still on their way. Without this, the next command would read the previous command's
+    /// late replies (shifted data). Real backends drain the IN endpoint; mocks need nothing.
+    fn resync(&mut self) {}
 }
 
-/// Fill `buf` by calling `read` with packet-sized buffers until it is full.
 /// Lets callers pick a backend at runtime (`Ch341<Box<dyn Transport>>`).
 impl<T: Transport + ?Sized> Transport for Box<T> {
     fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
@@ -69,8 +77,15 @@ impl<T: Transport + ?Sized> Transport for Box<T> {
     fn write_read(&mut self, out: &[u8], inbuf: &mut [u8]) -> Result<(), Error> {
         (**self).write_read(out, inbuf)
     }
+    fn resync(&mut self) {
+        (**self).resync()
+    }
 }
 
+/// Fill `buf` by calling `read` with packet-sized buffers until it is full.
+///
+/// A packet carrying more bytes than are still needed means the stream is out of sync (every
+/// CH341 reply is exactly as long as the request), so that is an error instead of being dropped.
 pub fn fill_from(
     mut read: impl FnMut(&mut [u8]) -> Result<usize, Error>,
     buf: &mut [u8],
@@ -85,9 +100,12 @@ pub fn fill_from(
                 expected: buf.len(),
             });
         }
-        let take = n.min(buf.len() - got);
-        buf[got..got + take].copy_from_slice(&packet[..take]);
-        got += take;
+        let want = buf.len() - got;
+        if n > want {
+            return Err(Error::Desync { extra: n - want });
+        }
+        buf[got..got + n].copy_from_slice(&packet[..n]);
+        got += n;
     }
     Ok(())
 }
@@ -189,7 +207,10 @@ impl<T: Transport> Ch341<T> {
             if self.trace {
                 self.emit(&format!("> {}", hex(&out)));
             }
-            self.transport.write_read(&out, rx)?;
+            if let Err(e) = self.transport.write_read(&out, rx) {
+                self.transport.resync();
+                return Err(e);
+            }
             if self.trace {
                 self.emit(&format!("< {}", hex(rx)));
             }
@@ -211,7 +232,10 @@ impl<T: Transport> Ch341<T> {
         if self.trace {
             self.emit(&format!("> {}", hex(&pkt)));
         }
-        self.transport.write_read(&pkt, out)?;
+        if let Err(e) = self.transport.write_read(&pkt, out) {
+            self.transport.resync();
+            return Err(e);
+        }
         if self.trace {
             self.emit(&format!("< {}", hex(out)));
         }
@@ -251,6 +275,7 @@ mod tests {
     struct Mock {
         writes: Vec<Vec<u8>>,
         reads: VecDeque<Vec<u8>>,
+        resyncs: usize,
     }
 
     impl Transport for Mock {
@@ -264,6 +289,10 @@ mod tests {
             };
             buf[..r.len()].copy_from_slice(&r);
             Ok(r.len())
+        }
+        fn resync(&mut self) {
+            self.resyncs += 1;
+            self.reads.clear();
         }
     }
 
@@ -319,5 +348,24 @@ mod tests {
             dev.into_inner().writes.last().unwrap(),
             &vec![0xAB, 0xB7, 0x20]
         );
+    }
+
+    #[test]
+    fn failed_transfer_resyncs_before_releasing_cs() {
+        let mut dev = Ch341::new(Mock::default());
+        assert!(dev.flash_read_jedec_id().is_err());
+        let mock = dev.into_inner();
+        assert_eq!(mock.resyncs, 1);
+    }
+
+    #[test]
+    fn excess_reply_bytes_are_a_desync_error() {
+        let mut mock = Mock::default();
+        // 4 bytes expected, 6 arrive in one packet: someone else's late reply is mixed in.
+        mock.reads.push_back(vec![0; 6]);
+        let mut dev = Ch341::new(mock);
+        let err = dev.flash_read_jedec_id().unwrap_err();
+        assert!(matches!(err, Error::Desync { extra: 2 }));
+        assert_eq!(dev.into_inner().resyncs, 1);
     }
 }

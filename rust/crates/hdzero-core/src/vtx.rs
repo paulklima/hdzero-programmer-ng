@@ -145,6 +145,7 @@ pub enum Phase {
 /// `progress(phase, done, total)` is called as the work proceeds.
 pub fn write_image<T: Transport>(
     dev: &mut Ch341<T>,
+    jedec: u32,
     image: &[u8],
     mut progress: impl FnMut(Phase, usize, usize),
 ) -> Result<(), FlashError> {
@@ -153,10 +154,19 @@ pub fn write_image<T: Transport>(
         REGION_LEN,
         "VTX image must cover block 0 + ID sector"
     );
-    // The VTX has a single flash that answers at every mux position.
+    let capacity = flash::write_capacity(jedec)?;
+    if REGION_LEN > capacity {
+        return Err(FlashError::TooLarge {
+            need: REGION_LEN,
+            capacity,
+        });
+    }
+    // The VTX has a single flash that answers at every mux position (verified on hardware,
+    // docs/CH341-PROTOCOL.md). Upstream happens to write through switch2, the last position its
+    // connect_vtx() selected; any position reaches the same chip.
     select_flash(dev, FlashSelect::Chip0)?;
     let result = (|| {
-        flash::check_unprotected(dev)?;
+        flash::check_unprotected(dev, jedec)?;
         progress(Phase::Erase, 0, 2);
         flash::erase_block64(dev, 0)?;
         progress(Phase::Erase, 1, 2);
@@ -176,7 +186,7 @@ pub fn write_image<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flash::sim::SimFlash;
+    use crate::flash::sim::{FailAfter, SimFlash};
 
     fn fw(len: usize) -> Vec<u8> {
         let mut f: Vec<u8> = (0..len).map(|i| (i * 13 + 1) as u8).collect();
@@ -224,7 +234,7 @@ mod tests {
         let mut dev = Ch341::new(sim);
         let img = build_image(&fw(0xE0D2), 0x54).unwrap();
         let mut phases = Vec::new();
-        write_image(&mut dev, &img, |p, _, _| {
+        write_image(&mut dev, 0xEF4014, &img, |p, _, _| {
             if phases.last() != Some(&p) {
                 phases.push(p)
             }
@@ -240,6 +250,41 @@ mod tests {
         assert!(sim.log.iter().any(|l| l == "erase 65536 @000000"));
         assert!(sim.log.iter().any(|l| l == "erase 4096 @010000"));
         assert!(!sim.log.iter().any(|l| l.contains("without WEL")));
+        assert!(!sim.log.iter().any(|l| l.contains("while busy")));
+        assert_eq!(sim.mux, Some(0xC2), "mux must be released");
+        assert!(
+            sim.log.iter().any(|l| l == "mux 43"),
+            "writes go through chip 0"
+        );
+    }
+
+    #[test]
+    fn usb_failure_mid_write_still_releases_the_mux() {
+        let img = build_image(&fw(5000), 0x54).unwrap();
+        // Let the protection check, erases and a few pages pass, then fail every transfer.
+        for ok_calls in [0, 3, 20, 60] {
+            let sim = SimFlash::new(1 << 20, 0xEF4014);
+            let mut dev = Ch341::new(FailAfter {
+                inner: sim,
+                ok_calls,
+            });
+            let err = write_image(&mut dev, 0xEF4014, &img, |_, _, _| {}).unwrap_err();
+            assert!(
+                matches!(err, FlashError::Usb(_)),
+                "ok_calls {ok_calls}: {err}"
+            );
+            let sim = dev.into_inner().inner;
+            assert_eq!(sim.mux, Some(0xC2), "ok_calls {ok_calls}: mux not released");
+        }
+    }
+
+    #[test]
+    fn unknown_chip_is_refused_before_touching_it() {
+        let mut dev = Ch341::new(SimFlash::new(1 << 20, 0x123456));
+        let img = build_image(&fw(100), 0x54).unwrap();
+        let err = write_image(&mut dev, 0x123456, &img, |_, _, _| {}).unwrap_err();
+        assert!(matches!(err, FlashError::UnknownChip(0x123456)));
+        assert!(dev.into_inner().log.is_empty());
     }
 
     #[test]
@@ -248,7 +293,7 @@ mod tests {
         sim.broken_program = true;
         let mut dev = Ch341::new(sim);
         let img = build_image(&fw(1000), 0x54).unwrap();
-        let err = write_image(&mut dev, &img, |_, _, _| {}).unwrap_err();
+        let err = write_image(&mut dev, 0xEF4014, &img, |_, _, _| {}).unwrap_err();
         assert!(matches!(err, FlashError::Verify { addr: 0, .. }));
     }
 }

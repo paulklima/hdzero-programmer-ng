@@ -58,6 +58,9 @@ pub struct NusbTransport {
     ep_out: Endpoint<Bulk, Out>,
     rx: InQueue,
     timeout: Duration,
+    /// Set when a cancelled OUT transfer could not be reaped: later completions would be paired
+    /// with the wrong write, so every further operation fails.
+    stuck: bool,
     // Keep the interface claimed for as long as the endpoints live.
     _interface: nusb::Interface,
 }
@@ -91,6 +94,7 @@ impl NusbTransport {
                 timeout,
             },
             timeout,
+            stuck: false,
             _interface: interface,
         };
         t.drain_stale_replies();
@@ -122,8 +126,18 @@ impl NusbTransport {
             Some(c) => c,
             None => {
                 self.ep_out.cancel_all();
-                // The cancelled transfer still has to be reaped before the next submit.
-                let _ = self.ep_out.wait_next_complete(Duration::from_secs(1));
+                // The cancelled transfer has to be reaped before the next submit, or every later
+                // write would be paired with this one's completion.
+                for _ in 0..5 {
+                    if self.ep_out.pending() == 0 {
+                        break;
+                    }
+                    let _ = self.ep_out.wait_next_complete(Duration::from_secs(1));
+                }
+                if self.ep_out.pending() != 0 {
+                    self.stuck = true;
+                    return Err(Error::Stuck);
+                }
                 return Err(Error::Timeout);
             }
         };
@@ -140,17 +154,32 @@ impl NusbTransport {
 
 impl Transport for NusbTransport {
     fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
+        if self.stuck {
+            return Err(Error::Stuck);
+        }
         self.submit_out(data);
         self.finish_out(data.len())
     }
 
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        if self.stuck {
+            return Err(Error::Stuck);
+        }
         self.rx.next(buf)
+    }
+
+    fn resync(&mut self) {
+        if !self.stuck {
+            self.drain_stale_replies();
+        }
     }
 
     /// Submit the write, collect replies from the read queue while it is in flight, then reap
     /// the write. No helper thread needed.
     fn write_read(&mut self, out: &[u8], inbuf: &mut [u8]) -> Result<(), Error> {
+        if self.stuck {
+            return Err(Error::Stuck);
+        }
         self.submit_out(out);
         let read = crate::fill_from(|b| self.rx.next(b), inbuf);
         let write = self.finish_out(out.len());

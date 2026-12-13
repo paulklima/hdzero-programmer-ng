@@ -100,6 +100,10 @@ impl Transport for UsbTransport {
             read
         })
     }
+
+    fn resync(&mut self) {
+        self.drain_stale_replies();
+    }
 }
 
 impl Drop for UsbTransport {

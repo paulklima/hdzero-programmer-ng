@@ -1,8 +1,10 @@
 mod releases;
 mod runlog;
+mod safefs;
 
 use std::fs;
 use std::io::Write as _;
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -118,10 +120,18 @@ enum Cmd {
         #[arg(long)]
         write: bool,
 
-        /// Allow a different target than the one on the VTX, an unrecognised firmware file,
-        /// or rewriting identical firmware
+        /// Allow writing a different target ID than the one on the VTX (only if you know the
+        /// ID byte on the VTX is wrong)
         #[arg(long)]
-        force: bool,
+        allow_target_change: bool,
+
+        /// Allow a file that doesn't start like HDZero VTX firmware
+        #[arg(long)]
+        allow_unknown_file: bool,
+
+        /// Write even if the VTX already has exactly this firmware and target ID
+        #[arg(long)]
+        rewrite: bool,
 
         /// Directory for the automatic backup
         #[arg(short, long, default_value = DEFAULT_OUT)]
@@ -146,8 +156,8 @@ enum Cmd {
         write: bool,
 
         /// Rewrite every block the images cover, even identical ones (like upstream)
-        #[arg(long)]
-        all_blocks: bool,
+        #[arg(long, alias = "all-blocks")]
+        rewrite: bool,
 
         /// Directory for the automatic backup
         #[arg(short, long, default_value = DEFAULT_OUT)]
@@ -401,7 +411,9 @@ fn main() -> ExitCode {
             version,
             target,
             write,
-            force,
+            allow_target_change,
+            allow_unknown_file,
+            rewrite,
             out,
             probe,
         } => flash_vtx_cmd(
@@ -412,7 +424,9 @@ fn main() -> ExitCode {
                 version,
                 target,
                 write,
-                force,
+                allow_target_change,
+                allow_unknown_file,
+                rewrite,
                 out,
             },
             &mut timings,
@@ -421,7 +435,7 @@ fn main() -> ExitCode {
             file,
             version,
             write,
-            all_blocks,
+            rewrite,
             out,
             probe,
         } => flash_monitor_cmd(
@@ -431,7 +445,7 @@ fn main() -> ExitCode {
                 file,
                 version,
                 write,
-                all_blocks,
+                rewrite,
                 out,
             },
             &mut timings,
@@ -455,15 +469,77 @@ fn main() -> ExitCode {
     }
 }
 
-fn open(verbose: bool) -> anyhow::Result<Dev> {
-    let (backend, queue) = *USB_OPTS.get().unwrap_or(&(Backend::Rusb, 0));
+/// The open adapter. Dropping it releases the flash mux, so every exit path (errors and early
+/// returns included) hands the flash chips back to the device.
+struct Session(Dev);
+
+impl Deref for Session {
+    type Target = Dev;
+    fn deref(&self) -> &Dev {
+        &self.0
+    }
+}
+
+impl DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut Dev {
+        &mut self.0
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = select_flash(&mut self.0, FlashSelect::Release);
+    }
+}
+
+/// End of the `--wait` period (`None`: no limit, e.g. an absurdly large value).
+fn wait_deadline(args: &ProbeArgs) -> Option<Instant> {
+    Instant::now().checked_add(Duration::from_secs(args.wait))
+}
+
+fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// Open the adapter and probe; with `--wait`, keep retrying both until a device answers.
+fn connect(
+    verbose: bool,
+    args: &ProbeArgs,
+    timings: &mut Timings,
+) -> anyhow::Result<(Session, ProbeReport)> {
+    let deadline = wait_deadline(args);
+    let mut dev = timings.time("open CH341", None, || {
+        let mut first = true;
+        loop {
+            match open(verbose) {
+                Ok(dev) => return Ok(dev),
+                Err(e) if args.wait > 0 && !expired(deadline) => {
+                    if first {
+                        errln!("{e:#}; retrying for up to {}s ...", args.wait);
+                        first = false;
+                    }
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    })?;
+    let report = timings.time("probe", None, || detect(&mut dev, args, deadline))?;
+    print_report(&report);
+    Ok((dev, report))
+}
+
+fn open(verbose: bool) -> anyhow::Result<Session> {
+    let (backend, queue) = *USB_OPTS
+        .get()
+        .unwrap_or(&(Backend::Nusb, ch341::usb_nusb::DEFAULT_QUEUE));
     let transport: Box<dyn Transport> = match backend {
         Backend::Rusb => Box::new(UsbTransport::open().context("opening CH341 (rusb)")?),
         Backend::Nusb => {
             Box::new(NusbTransport::open_with_queue(queue).context("opening CH341 (nusb)")?)
         }
     };
-    let mut dev = Ch341::new(transport);
+    let mut dev = Session(Ch341::new(transport));
     dev.set_trace(verbose);
     dev.set_trace_sink(|line| {
         eprintln!("{line}");
@@ -475,14 +551,17 @@ fn open(verbose: bool) -> anyhow::Result<Dev> {
 }
 
 /// Probe, retrying up to `--wait` seconds until a known device answers.
-fn detect(dev: &mut Dev, args: &ProbeArgs) -> anyhow::Result<ProbeReport> {
+fn detect(
+    dev: &mut Dev,
+    args: &ProbeArgs,
+    deadline: Option<Instant>,
+) -> anyhow::Result<ProbeReport> {
     let settle = Duration::from_millis(args.settle_ms);
-    let deadline = Instant::now() + Duration::from_secs(args.wait);
     let mut attempts = 0u32;
     let report = loop {
         attempts += 1;
         let report = hdzero_core::probe_with_settle(dev, settle).context("probing flash chips")?;
-        if report.detected != Detected::Unknown || Instant::now() >= deadline {
+        if report.detected != Detected::Unknown || expired(deadline) {
             break report;
         }
         if attempts == 1 {
@@ -530,15 +609,17 @@ fn print_report(report: &ProbeReport) {
 }
 
 fn probe_cmd(verbose: bool, args: &ProbeArgs, timings: &mut Timings) -> anyhow::Result<ExitCode> {
-    let mut dev = timings.time("open CH341", None, || open(verbose))?;
-    let report = timings.time("probe", None, || detect(&mut dev, args))?;
-    print_report(&report);
+    let (_dev, report) = connect(verbose, args, timings)?;
+    // Not 2: clap uses that for usage errors.
     Ok(if report.detected == Detected::Unknown {
-        ExitCode::from(2)
+        ExitCode::from(EXIT_NO_DEVICE)
     } else {
         ExitCode::SUCCESS
     })
 }
+
+/// `hdz probe` exit code when no known device answered.
+const EXIT_NO_DEVICE: u8 = 3;
 
 /// How long to poll for written monitor settings to show up in the read registers.
 const READBACK_TIMEOUT: Duration = Duration::from_secs(6);
@@ -563,9 +644,7 @@ fn monitor_cmd(
     hold: Duration,
     timings: &mut Timings,
 ) -> anyhow::Result<ExitCode> {
-    let mut dev = timings.time("open CH341", None, || open(verbose))?;
-    let report = timings.time("probe", None, || detect(&mut dev, args))?;
-    print_report(&report);
+    let (mut dev, report) = connect(verbose, args, timings)?;
     if report.detected != Detected::Monitor {
         bail!("no HDZero Monitor detected (is it powered by its own supply?)");
     }
@@ -693,9 +772,7 @@ fn dump_cmd(
     opts: DumpOpts,
     timings: &mut Timings,
 ) -> anyhow::Result<ExitCode> {
-    let mut dev = timings.time("open CH341", None, || open(verbose))?;
-    let report = timings.time("probe", None, || detect(&mut dev, args))?;
-    print_report(&report);
+    let (mut dev, report) = connect(verbose, args, timings)?;
     dev.set_trace(false);
 
     let (kind, default_chips) = match report.detected {
@@ -722,12 +799,12 @@ fn dump_cmd(
         let path = opts
             .out
             .join(format!("hdzero-{kind}-chip{chip}-{id:06X}.bin"));
-        if path.exists() && !opts.force {
+        if fs::symlink_metadata(&path).is_ok() && !opts.force {
             bail!("{} exists (use --force to overwrite)", path.display());
         }
         jobs.push(DumpJob { chip, len, path });
     }
-    runlog::ensure_dir(&opts.out).with_context(|| format!("creating {}", opts.out.display()))?;
+    safefs::ensure_dir(&opts.out).with_context(|| format!("creating {}", opts.out.display()))?;
 
     for job in &jobs {
         select_flash(&mut dev, FlashSelect::CHIPS[job.chip])?;
@@ -751,9 +828,9 @@ fn dump_cmd(
             }
         }
         timings.time(&format!("chip {} write file", job.chip), None, || {
-            fs::write(&job.path, &data).with_context(|| format!("writing {}", job.path.display()))
+            safefs::write_new(&job.path, &data, opts.force)
+                .with_context(|| format!("writing {}", job.path.display()))
         })?;
-        runlog::give_to_sudo_user(&job.path);
         out!(
             "chip {}: {} bytes -> {}  crc32 {:08X}{}",
             job.chip,
@@ -773,9 +850,14 @@ struct FlashVtxOpts {
     version: Option<String>,
     target: Option<String>,
     write: bool,
-    force: bool,
+    allow_target_change: bool,
+    allow_unknown_file: bool,
+    rewrite: bool,
     out: PathBuf,
 }
+
+/// Size of a full VTX flash dump: all three VTX flash IDs are 1 MiB parts.
+const VTX_FLASH_LEN: usize = 1 << 20;
 
 /// What the input file turned out to be.
 enum VtxInput {
@@ -786,6 +868,13 @@ enum VtxInput {
 }
 
 fn load_vtx_input(path: &std::path::Path) -> anyhow::Result<VtxInput> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.starts_with("hdzero-monitor-") || name.starts_with("monitor-backup-") {
+        bail!(
+            "{} is a Monitor dump/backup, not VTX firmware",
+            path.display()
+        );
+    }
     let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if zipfile::is_zip(&data) {
         let fw = zipfile::extract(&data, vtx::ZIP_ENTRY)
@@ -808,7 +897,7 @@ fn load_vtx_input(path: &std::path::Path) -> anyhow::Result<VtxInput> {
         );
         vtx::check_size(&data)?;
         Ok(VtxInput::Firmware(data))
-    } else if data.len() < vtx::REGION_LEN && data.len() == vtx::FW_MAX {
+    } else if data.len() == vtx::FW_MAX {
         // `hdz dump --length 64k`: the firmware block, erased tail included.
         let fw = data[..vtx::firmware_len(&data)].to_vec();
         out!(
@@ -819,7 +908,7 @@ fn load_vtx_input(path: &std::path::Path) -> anyhow::Result<VtxInput> {
         );
         vtx::check_size(&fw)?;
         Ok(VtxInput::Firmware(fw))
-    } else if data.len() >= vtx::REGION_LEN {
+    } else if data.len() == vtx::REGION_LEN || data.len() == VTX_FLASH_LEN {
         let region = data[..vtx::REGION_LEN].to_vec();
         let n = vtx::firmware_len(&region);
         out!(
@@ -833,28 +922,30 @@ fn load_vtx_input(path: &std::path::Path) -> anyhow::Result<VtxInput> {
         Ok(VtxInput::Dump(region))
     } else {
         bail!(
-            "{}: {} bytes is neither firmware (<= 64 KiB) nor a flash dump (>= {} bytes)",
+            "{}: {} bytes is neither firmware (< 64 KiB), a 64 KiB firmware dump, nor a VTX \
+             flash dump ({} or {} bytes)",
             path.display(),
             data.len(),
-            vtx::REGION_LEN
+            vtx::REGION_LEN,
+            VTX_FLASH_LEN
         );
     }
 }
 
-fn check_vtx_header(input: &VtxInput, force: bool) -> anyhow::Result<()> {
+fn check_vtx_header(input: &VtxInput, allow_unknown: bool) -> anyhow::Result<()> {
     let fw: &[u8] = match input {
         VtxInput::Firmware(fw) => fw,
         VtxInput::Dump(region) => &region[..vtx::firmware_len(region)],
     };
     if !vtx::looks_like_vtx_firmware(fw) {
-        if !force {
+        if !allow_unknown {
             bail!(
                 "this doesn't look like HDZero VTX firmware (starts with {:02X?}); \
-                 use --force if you are sure",
+                 use --allow-unknown-file if you are sure",
                 &fw[..fw.len().min(4)]
             );
         }
-        errln!("warning: unrecognised firmware header, continuing because of --force");
+        errln!("warning: unrecognised firmware header, continuing (--allow-unknown-file)");
     }
     Ok(())
 }
@@ -945,6 +1036,58 @@ fn target_list() -> String {
         .join(", ")
 }
 
+/// Which target ID to write, plus a note to print. `requested` is `--target`, `dump_id` the ID
+/// stored in a dump being restored, `current` the ID byte on the VTX now.
+///
+/// Only a VTX without an ID (0xFF, e.g. flashed from goggles) may get a new target freely; any
+/// other ID, known or not, is only changed with `--allow-target-change`.
+fn decide_target(
+    requested: Option<u8>,
+    dump_id: Option<u8>,
+    current: u8,
+    allow_change: bool,
+) -> Result<(u8, Option<String>), String> {
+    let target = match requested.or(dump_id) {
+        Some(t) => t,
+        None if vtx::target_by_id(current).is_some() => current,
+        None => {
+            return Err(format!(
+                "the VTX has no known target ID ({}), so pass --target. Known: {}",
+                target_label(current),
+                target_list()
+            ))
+        }
+    };
+    if target == current {
+        return Ok((target, None));
+    }
+    if current == 0xFF {
+        return Ok((
+            target,
+            Some(format!(
+                "note: the VTX has no target ID yet; writing {}. Make sure it matches the hardware",
+                target_label(target)
+            )),
+        ));
+    }
+    if !allow_change {
+        return Err(format!(
+            "the VTX says it is {}, but you are writing {}. Firmware for the wrong hardware \
+             won't work; use --allow-target-change only if you know the VTX ID byte is wrong",
+            target_label(current),
+            target_label(target)
+        ));
+    }
+    Ok((
+        target,
+        Some(format!(
+            "warning: changing target {} -> {} (--allow-target-change)",
+            target_label(current),
+            target_label(target)
+        )),
+    ))
+}
+
 fn flash_vtx_cmd(
     verbose: bool,
     args: &ProbeArgs,
@@ -970,12 +1113,10 @@ fn flash_vtx_cmd(
         (None, None, _) => bail!("give a firmware file or --version"),
     };
     if let Some(i) = &input {
-        check_vtx_header(i, opts.force)?;
+        check_vtx_header(i, opts.allow_unknown_file)?;
     }
 
-    let mut dev = timings.time("open CH341", None, || open(verbose))?;
-    let report = timings.time("probe", None, || detect(&mut dev, args))?;
-    print_report(&report);
+    let (mut dev, report) = connect(verbose, args, timings)?;
     let Detected::Vtx { flash_id } = report.detected else {
         bail!("no HDZero VTX detected");
     };
@@ -1008,38 +1149,25 @@ fn flash_vtx_cmd(
             })?;
             let version = opts.version.as_deref().unwrap_or("latest");
             let i = download_vtx(version, t, &opts.out)?;
-            check_vtx_header(&i, opts.force)?;
+            check_vtx_header(&i, opts.allow_unknown_file)?;
             i
         }
     };
 
     // Which target ID to write.
-    let target_id = match (&requested, &input) {
-        (Some(t), _) => t.id,
-        (None, VtxInput::Dump(region)) => region[vtx::TARGET_ID_ADDR],
-        (None, VtxInput::Firmware(_)) => match vtx::target_by_id(cur_id) {
-            Some(t) => t.id,
-            None => bail!(
-                "the VTX has no known target ID ({}), so pass --target. Known: {}",
-                target_label(cur_id),
-                target_list()
-            ),
-        },
+    let dump_id = match &input {
+        VtxInput::Dump(region) => Some(region[vtx::TARGET_ID_ADDR]),
+        VtxInput::Firmware(_) => None,
     };
-    if vtx::target_by_id(cur_id).is_some() && target_id != cur_id {
-        if !opts.force {
-            bail!(
-                "the VTX says it is {}, but you are writing {}. Wrong firmware for the hardware \
-                 won't work; use --force only if you know the VTX ID byte is wrong",
-                target_label(cur_id),
-                target_label(target_id)
-            );
-        }
-        errln!(
-            "warning: changing target {} -> {} (--force)",
-            target_label(cur_id),
-            target_label(target_id)
-        );
+    let (target_id, note) = decide_target(
+        requested.as_ref().map(|t| t.id),
+        dump_id,
+        cur_id,
+        opts.allow_target_change,
+    )
+    .map_err(anyhow::Error::msg)?;
+    if let Some(note) = note {
+        errln!("{note}");
     }
 
     let image = match &input {
@@ -1058,7 +1186,7 @@ fn flash_vtx_cmd(
         crc32fast::hash(&image[..new_len]),
         target_label(target_id)
     );
-    if image == current && !opts.force {
+    if image == current && !opts.rewrite {
         out!("the VTX already has exactly this firmware and target ID; nothing to do");
         select_flash(&mut dev, FlashSelect::Release)?;
         return Ok(ExitCode::SUCCESS);
@@ -1070,7 +1198,7 @@ fn flash_vtx_cmd(
     }
 
     // Full backup before touching anything; also a cross-check that reads are reliable.
-    runlog::ensure_dir(&opts.out).with_context(|| format!("creating {}", opts.out.display()))?;
+    safefs::ensure_dir(&opts.out).with_context(|| format!("creating {}", opts.out.display()))?;
     let (y, mo, d, h, mi, s) = runlog::utc_now();
     let backup_path = opts.out.join(format!(
         "vtx-backup-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}-{flash_id:06X}.bin"
@@ -1081,9 +1209,8 @@ fn flash_vtx_cmd(
     if backup[..vtx::REGION_LEN] != current[..] {
         bail!("two reads of the same flash differ; not writing (check cable / socket)");
     }
-    fs::write(&backup_path, &backup)
+    safefs::write_new(&backup_path, &backup, false)
         .with_context(|| format!("writing {}", backup_path.display()))?;
-    runlog::give_to_sudo_user(&backup_path);
     out!(
         "backup: {} (CRC32 {:08X})",
         backup_path.display(),
@@ -1093,7 +1220,7 @@ fn flash_vtx_cmd(
     out!("writing; do not unplug the VTX ...");
     let mut printer = PhasePrinter::default();
     let result = timings.time("write + verify", Some(vtx::REGION_LEN), || {
-        let r = vtx::write_image(&mut dev, &image, |p, done, total| {
+        let r = vtx::write_image(&mut dev, flash_id, &image, |p, done, total| {
             printer.update(p, done, total)
         });
         eprintln!(); // end the progress line before the timing line
@@ -1122,7 +1249,7 @@ struct FlashMonitorOpts {
     file: Option<PathBuf>,
     version: Option<String>,
     write: bool,
-    all_blocks: bool,
+    rewrite: bool,
     out: PathBuf,
 }
 
@@ -1136,7 +1263,7 @@ fn flash_monitor_cmd(
         file,
         version,
         write,
-        all_blocks,
+        rewrite,
         out,
     } = opts;
     let out_dir = out.as_path();
@@ -1175,9 +1302,7 @@ fn flash_monitor_cmd(
         );
     }
 
-    let mut dev = timings.time("open CH341", None, || open(verbose))?;
-    let report = timings.time("probe", None, || detect(&mut dev, args))?;
-    print_report(&report);
+    let (mut dev, report) = connect(verbose, args, timings)?;
     if report.detected != Detected::Monitor {
         bail!("no HDZero Monitor detected (is it powered by its own supply?)");
     }
@@ -1186,6 +1311,7 @@ fn flash_monitor_cmd(
     // Read every region the update covers and find the blocks that differ.
     struct Plan {
         chip: FlashSelect,
+        jedec: u32,
         wanted: Vec<u8>,
         current: Vec<u8>,
         blocks: Vec<usize>,
@@ -1197,6 +1323,7 @@ fn flash_monitor_cmd(
             out!("chip {i}: empty image, skipped");
             plans.push(Plan {
                 chip,
+                jedec: report.ids[i],
                 wanted: vec![],
                 current: vec![],
                 blocks: vec![],
@@ -1217,7 +1344,7 @@ fn flash_monitor_cmd(
         let current = timings.time(&format!("chip {i} read"), Some(wanted.len()), || {
             read_with_progress(&mut dev, &format!("chip {i} reading"), wanted.len())
         })?;
-        let blocks = if all_blocks {
+        let blocks = if rewrite {
             (0..wanted.len() / flash::BLOCK_SIZE).collect()
         } else {
             flash::changed_blocks(&current, &wanted)
@@ -1244,6 +1371,7 @@ fn flash_monitor_cmd(
         );
         plans.push(Plan {
             chip,
+            jedec: report.ids[i],
             wanted,
             current,
             blocks,
@@ -1265,30 +1393,49 @@ fn flash_monitor_cmd(
         return Ok(ExitCode::SUCCESS);
     }
 
+    // Re-read every block that will be rewritten: those are the backup bytes that matter, and
+    // two identical reads show the connection is reliable.
+    let reread: usize = plans
+        .iter()
+        .map(|p| p.blocks.len() * flash::BLOCK_SIZE)
+        .sum();
+    timings.time("re-read changed blocks", Some(reread), || {
+        for (i, p) in plans.iter().enumerate() {
+            if p.blocks.is_empty() {
+                continue;
+            }
+            select_flash(&mut dev, p.chip)?;
+            for &b in &p.blocks {
+                let start = b * flash::BLOCK_SIZE;
+                let end = (start + flash::BLOCK_SIZE).min(p.current.len());
+                let mut again = vec![0u8; end - start];
+                flash::read(&mut dev, start as u32, &mut again, |_| {})?;
+                if again[..] != p.current[start..end] {
+                    bail!(
+                        "chip {i}: two reads of block 0x{start:06X} differ; not writing. Retry; \
+                         if it persists, check power and cable"
+                    );
+                }
+            }
+        }
+        select_flash(&mut dev, FlashSelect::Release)?;
+        Ok(())
+    })?;
+
     // Backup of everything that will be touched, in the release file format (restorable).
-    // First re-read one block per chip: a cheap check that the reads are reliable.
-    for (i, p) in plans.iter().enumerate() {
-        if p.current.is_empty() {
-            continue;
-        }
-        select_flash(&mut dev, p.chip)?;
-        let mut again = vec![0u8; flash::BLOCK_SIZE.min(p.current.len())];
-        flash::read(&mut dev, 0, &mut again, |_| {})?;
-        if again[..] != p.current[..again.len()] {
-            bail!("chip {i}: two reads differ; not writing (check power and cable)");
-        }
-    }
-    select_flash(&mut dev, FlashSelect::Release)?;
-    runlog::ensure_dir(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
+    safefs::ensure_dir(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
     let (y, mo, d, h, mi, s) = runlog::utc_now();
     let backup_path = out_dir.join(format!(
         "monitor-backup-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.bin"
     ));
     let backup =
         MonitorFirmware::from_regions([&plans[0].current, &plans[1].current, &plans[2].current]);
-    fs::write(&backup_path, backup.to_bytes())
+    let backup_bytes = backup.to_bytes();
+    if MonitorFirmware::parse(&backup_bytes).ok().as_ref() != Some(&backup) {
+        bail!("internal error: the backup would not be restorable; not writing");
+    }
+    safefs::write_new(&backup_path, &backup_bytes, false)
         .with_context(|| format!("writing {}", backup_path.display()))?;
-    runlog::give_to_sudo_user(&backup_path);
     out!("backup: {}", backup_path.display());
 
     out!("writing; do not unplug or power off the Monitor ...");
@@ -1300,17 +1447,18 @@ fn flash_monitor_cmd(
         let start = Instant::now();
         let mut last: Option<Instant> = None;
         let result = timings.time(&label, Some(p.blocks.len() * flash::BLOCK_SIZE), || {
-            let r = monitor_fw::write_chip(&mut dev, p.chip, &p.wanted, &p.blocks, |d, t| {
-                if d == t || last.is_none_or(|l| l.elapsed() >= Duration::from_millis(250)) {
-                    last = Some(Instant::now());
-                    eprint!(
-                        "\r{label}: {:5.1}%  {:.0}s   ",
-                        d as f64 * 100.0 / t.max(1) as f64,
-                        start.elapsed().as_secs_f64()
-                    );
-                    let _ = std::io::stderr().flush();
-                }
-            });
+            let r =
+                monitor_fw::write_chip(&mut dev, p.chip, p.jedec, &p.wanted, &p.blocks, |d, t| {
+                    if d == t || last.is_none_or(|l| l.elapsed() >= Duration::from_millis(250)) {
+                        last = Some(Instant::now());
+                        eprint!(
+                            "\r{label}: {:5.1}%  {:.0}s   ",
+                            d as f64 * 100.0 / t.max(1) as f64,
+                            start.elapsed().as_secs_f64()
+                        );
+                        let _ = std::io::stderr().flush();
+                    }
+                });
             eprintln!();
             Ok(r?)
         });
@@ -1441,6 +1589,91 @@ mod tests {
         assert_eq!(parse_cell_voltage("4.2V"), Ok(42));
         assert!(parse_cell_voltage("4.3").is_err());
         assert_eq!(parse_on_off("off"), Ok(0));
+    }
+
+    #[test]
+    fn target_decisions() {
+        const WHOOP: u8 = 0x54;
+        const RACE: u8 = 0x55;
+        const UNKNOWN: u8 = 0x70; // not in the table (e.g. a newer target)
+        const NONE: u8 = 0xFF;
+        // (requested, dump id, current, allow change) -> Some(target) or None (refused)
+        type Row = (Option<u8>, Option<u8>, u8, bool, Option<u8>);
+        let table: &[Row] = &[
+            // Same target: always fine.
+            (None, None, WHOOP, false, Some(WHOOP)),
+            (Some(WHOOP), None, WHOOP, false, Some(WHOOP)),
+            (None, Some(WHOOP), WHOOP, false, Some(WHOOP)),
+            (Some(UNKNOWN), None, UNKNOWN, false, Some(UNKNOWN)),
+            // No ID on the VTX: any target, but one must be given.
+            (Some(RACE), None, NONE, false, Some(RACE)),
+            (None, Some(WHOOP), NONE, false, Some(WHOOP)),
+            (None, None, NONE, true, None),
+            // Known ID, different target: only with --allow-target-change.
+            (Some(RACE), None, WHOOP, false, None),
+            (Some(RACE), None, WHOOP, true, Some(RACE)),
+            (None, Some(RACE), WHOOP, false, None),
+            (None, Some(NONE), WHOOP, false, None), // restoring an un-ID'd backup
+            (None, Some(NONE), WHOOP, true, Some(NONE)),
+            // Unknown non-0xFF ID: never silently overwritten (the review's Major finding).
+            (Some(WHOOP), None, UNKNOWN, false, None),
+            (Some(WHOOP), None, UNKNOWN, true, Some(WHOOP)),
+            (None, None, UNKNOWN, true, None), // which firmware? needs --target
+            // --target wins over the dump's ID.
+            (Some(WHOOP), Some(RACE), WHOOP, false, Some(WHOOP)),
+        ];
+        for &(req, dump, cur, allow, want) in table {
+            let got = decide_target(req, dump, cur, allow).ok().map(|(t, _)| t);
+            assert_eq!(
+                got, want,
+                "req {req:?} dump {dump:?} cur {cur:#X} allow {allow}"
+            );
+        }
+    }
+
+    #[test]
+    fn vtx_input_kinds() {
+        let dir = std::env::temp_dir().join(format!("hdz-vtxin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut fw = vec![0xFFu8; vtx::FW_MAX];
+        fw[..4].copy_from_slice(&[0x04, 0x00, 0x9A, 0x04]);
+        fw[4..1000].fill(0x11);
+        let write = |name: &str, data: &[u8]| {
+            let p = dir.join(name);
+            fs::write(&p, data).unwrap();
+            p
+        };
+        let kind = |p: &std::path::Path| match load_vtx_input(p) {
+            Ok(VtxInput::Firmware(_)) => "fw",
+            Ok(VtxInput::Dump(_)) => "dump",
+            Err(_) => "refused",
+        };
+        assert_eq!(kind(&write("raw.bin", &fw[..1000])), "fw");
+        assert_eq!(kind(&write("fw64k.bin", &fw)), "fw");
+        let mut region = fw.clone();
+        region.resize(vtx::REGION_LEN, 0xFF);
+        assert_eq!(kind(&write("region.bin", &region)), "dump");
+        let mut full = region.clone();
+        full.resize(VTX_FLASH_LEN, 0xFF);
+        assert_eq!(kind(&write("full.bin", &full)), "dump");
+        // A 16 MiB Monitor chip or other odd sizes are not VTX dumps.
+        full.resize(2 * VTX_FLASH_LEN, 0xFF);
+        assert_eq!(kind(&write("big.bin", &full)), "refused");
+        assert_eq!(
+            kind(&write("odd.bin", &region[..vtx::REGION_LEN - 1])),
+            "refused"
+        );
+        // Monitor files are refused by name (their chip-0 image has the VTX header).
+        assert_eq!(
+            kind(&write("hdzero-monitor-chip0-EF4018.bin", &fw)),
+            "refused"
+        );
+        assert_eq!(
+            kind(&write("monitor-backup-20261213-120000.bin", &fw)),
+            "refused"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

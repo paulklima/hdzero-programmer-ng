@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context};
 use serde::Deserialize;
 
-use crate::runlog::{self, out};
+use crate::runlog::out;
+use crate::safefs;
 
 pub const VTX_REPO: &str = "hd-zero/hdzero-vtx";
 pub const MONITOR_REPO: &str = "hd-zero/monitor";
@@ -68,7 +69,7 @@ impl Release {
     pub fn date(&self) -> &str {
         self.published_at
             .as_deref()
-            .map_or("", |d| &d[..d.len().min(10)])
+            .map_or("", |d| d.get(..10).unwrap_or(d))
     }
 
     pub fn asset(&self, name: &str) -> Option<&Asset> {
@@ -140,6 +141,15 @@ pub fn pick<'a>(releases: &'a [Release], version: &str) -> anyhow::Result<&'a Re
     })
 }
 
+/// Tag and asset names become path components of the cache: allow only plain names.
+fn safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// Download `asset` of `release` into the cache (reused if it is already there with the right
 /// size) and return its path.
 pub fn fetch_asset(
@@ -156,6 +166,11 @@ pub fn fetch_asset(
             names.join(", ")
         )
     })?;
+    for name in [release.tag_name.as_str(), asset.name.as_str()] {
+        if !safe_name(name) {
+            bail!("refusing unexpected release/asset name {name:?} from GitHub");
+        }
+    }
     if asset.size > MAX_ASSET {
         bail!(
             "asset {asset_name} is unexpectedly large ({} bytes)",
@@ -179,7 +194,7 @@ pub fn fetch_asset(
         out_dir.join("firmware").join(repo_dir),
         dir.clone(),
     ] {
-        runlog::ensure_dir(&d).with_context(|| format!("creating {}", d.display()))?;
+        safefs::ensure_dir(&d).with_context(|| format!("creating {}", d.display()))?;
     }
     out!(
         "downloading {repo} {} {} ({} bytes) ...",
@@ -206,11 +221,10 @@ pub fn fetch_asset(
     }
     if asset.check_digest(&data)? {
         out!("SHA-256 matches GitHub's published digest");
+    } else {
+        out!("note: GitHub publishes no SHA-256 for this asset; only the size was checked");
     }
-    let part = path.with_extension("part");
-    fs::write(&part, &data).with_context(|| format!("writing {}", part.display()))?;
-    fs::rename(&part, &path).with_context(|| format!("writing {}", path.display()))?;
-    runlog::give_to_sudo_user(&path);
+    safefs::write_atomic(&path, &data).with_context(|| format!("writing {}", path.display()))?;
     out!("firmware: {}", path.display());
     Ok(path)
 }
@@ -241,6 +255,24 @@ mod tests {
         assert_eq!(pick(&rs, "v1.3.0-rc1").unwrap().tag_name, "v1.3.0-rc1");
         assert!(pick(&rs, "9.9").is_err());
         assert_eq!(rs[1].date(), "2026-11-23");
+        let mut odd = rel("v1", false);
+        odd.published_at = Some("2026-11-2\u{e9}xx".into());
+        assert_eq!(odd.date(), "2026-11-2\u{e9}xx"); // no panic on a char boundary
+    }
+
+    #[test]
+    fn cache_names_are_plain() {
+        for ok in [
+            "v1.7.0",
+            "hdzero_whoop.zip",
+            "HDZero_Monitor.bin",
+            "v1.3.0-rc1",
+        ] {
+            assert!(safe_name(ok), "{ok}");
+        }
+        for bad in ["", "..", ".hidden", "a/b", "..\\x", "v1 0", "x\0"] {
+            assert!(!safe_name(bad), "{bad:?}");
+        }
     }
 
     #[test]
