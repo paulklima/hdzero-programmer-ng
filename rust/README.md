@@ -93,11 +93,26 @@ USB reads doesn't help). 1 MiB takes 8.6 s, a 16 MiB Monitor chip 2 min 17 s.
 USB backend: `nusb` (pure Rust, default) or `--backend rusb` (libusb). Both give identical data
 and speed.
 
+## Official firmware (download)
+
+```sh
+./rust/target/docker/release/hdz releases vtx        # newest 10 releases, with targets
+./rust/target/docker/release/hdz releases monitor
+```
+
+Both flash commands accept `--version <tag>` or `--version latest` instead of a file; `latest` is
+the newest non-pre-release. Downloads come from the GitHub releases of `hd-zero/hdzero-vtx` and
+`hd-zero/monitor`, are checked against GitHub's published SHA-256 when there is one (Monitor yes,
+older VTX zips no; those are still CRC-checked by the zip reader), and are cached in
+`hdz-dumps/firmware/<repo>/<tag>/`. For the VTX, the target comes from `--target` or from the ID
+byte on the VTX. Without a GitHub login the API allows 60 requests per hour.
+
 ## Flash VTX firmware
 
 ```sh
-sudo ./rust/target/docker/release/hdz flash-vtx hdzero_whoop.zip --target whoop          # dry run
-sudo ./rust/target/docker/release/hdz flash-vtx hdzero_whoop.zip --target whoop --write  # flash
+sudo ./rust/target/docker/release/hdz flash-vtx --version latest                         # dry run
+sudo ./rust/target/docker/release/hdz flash-vtx --version latest --write                 # flash
+sudo ./rust/target/docker/release/hdz flash-vtx hdzero_whoop.zip --target whoop --write  # local file
 ```
 
 - **Input:** a release zip from [hd-zero/hdzero-vtx](https://github.com/hd-zero/hdzero-vtx/releases)
@@ -122,9 +137,9 @@ sudo ./rust/target/docker/release/hdz flash-vtx hdzero_whoop.zip --target whoop 
 ## Flash Monitor firmware
 
 ```sh
-curl -L -o hdz-dumps/HDZero_Monitor.bin https://github.com/hd-zero/monitor/releases/download/v1.2.1/HDZero_Monitor.bin
-sudo ./rust/target/docker/release/hdz flash-monitor hdz-dumps/HDZero_Monitor.bin           # dry run
-sudo ./rust/target/docker/release/hdz flash-monitor hdz-dumps/HDZero_Monitor.bin --write   # flash
+sudo ./rust/target/docker/release/hdz flash-monitor --version latest           # dry run
+sudo ./rust/target/docker/release/hdz flash-monitor --version latest --write   # flash
+sudo ./rust/target/docker/release/hdz flash-monitor HDZero_Monitor.bin --write # local file
 ```
 
 The Monitor needs its own power supply. The file holds three images (DM5680 → chip 0, FPGA →
