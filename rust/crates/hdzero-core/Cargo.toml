@@ -1,0 +1,11 @@
+[package]
+name = "hdzero-core"
+description = "HDZero device logic (VTX, Monitor, Event VRX) on top of the ch341 crate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+ch341 = { path = "../ch341", default-features = false }

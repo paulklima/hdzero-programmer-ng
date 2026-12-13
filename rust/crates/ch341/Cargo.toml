@@ -1,0 +1,17 @@
+[package]
+name = "ch341"
+description = "CH341A USB protocol (SPI, I2C, GPIO) without vendor drivers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[features]
+default = ["rusb"]
+# Native USB backend (libusb). Disable for WASM/WebUSB builds.
+rusb = ["dep:rusb"]
+
+[dependencies]
+rusb = { workspace = true, optional = true }
+thiserror.workspace = true

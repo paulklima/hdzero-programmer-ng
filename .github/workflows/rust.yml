@@ -1,0 +1,52 @@
+name: Rust
+
+on:
+  push:
+    paths: ["rust/**", ".github/workflows/rust.yml"]
+  pull_request:
+    paths: ["rust/**", ".github/workflows/rust.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: rust
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin: hdz
+          - os: windows-latest
+            bin: hdz.exe
+          - os: macos-latest
+            bin: hdz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup default stable
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+
+      - name: Build release binary
+        run: cargo build --release -p hdz-cli
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hdz-${{ matrix.os }}
+          path: rust/target/release/${{ matrix.bin }}
+          if-no-files-found: error

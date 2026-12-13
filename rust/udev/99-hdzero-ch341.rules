@@ -1,0 +1,4 @@
+# CH341A in EPP/MEM/I2C mode: HDZero programmer dongle (and likely Monitor / Event VRX).
+# Gives the logged-in user access via libusb, with no kernel module needed.
+# Install:  sudo cp 99-hdzero-ch341.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+SUBSYSTEM=="usb", ATTR{idVendor}=="1a86", ATTR{idProduct}=="5512", MODE="0660", TAG+="uaccess"
