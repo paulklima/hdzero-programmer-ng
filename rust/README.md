@@ -91,6 +91,30 @@ Speed: SPI data goes out in batches of 32 packets per USB write, with replies re
 WCH's driver does). Each 31-byte reply is still its own USB transfer, so expect roughly tens of
 KiB/s to a few hundred. A 16 MiB Monitor chip takes minutes.
 
+## Monitor settings (I2C)
+
+The Monitor must be powered by its own supply. Without options, `hdz monitor` only reads:
+
+```sh
+sudo ./rust/target/docker/release/hdz monitor
+```
+
+It prints the FPGA version and the seven settings (brightness, contrast, saturation, backlight,
+cell count, warning cell voltage, OSD); a plain read sends no heartbeat and writes nothing. With
+options it changes those settings. Like upstream it always writes all seven (the current values
+plus your changes): once the heartbeat runs, the Monitor uses every write register, and unwritten
+ones would be 0. Then it polls the read registers until they match (the Monitor takes about 2.6 s; timeout 6 s):
+
+```sh
+sudo ./rust/target/docker/release/hdz monitor --backlight 50 --osd off   # others unchanged
+sudo ./rust/target/docker/release/hdz monitor --defaults          # upstream's "Reset" button
+sudo ./rust/target/docker/release/hdz monitor --brightness 120 --hold 10
+```
+
+Ranges as in upstream: brightness/contrast/saturation 0..254, backlight 1..100, `--cells auto`
+or 2..6, `--warn-voltage` 2.8..4.2, `--osd on|off`. `--hold N` keeps sending the USB heartbeat
+(register `0x13`, every 100 ms) for N seconds, like upstream does while the Monitor tab is open.
+
 ## Interpreting the probe
 - **Three matching known IDs:** the mux packet and the SPI path are verified.
 - **`0xFFFFFF` or `0x000000` everywhere:** SPI is not working (CS, bit order, wiring or power).

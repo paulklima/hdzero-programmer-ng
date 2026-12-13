@@ -185,6 +185,24 @@ impl<T: Transport> Ch341<T> {
         Ok(())
     }
 
+    /// I2C write to 7-bit address `addr7` (the device sends no reply, so a NAK goes unnoticed).
+    pub fn i2c_write(&mut self, addr7: u8, data: &[u8]) -> Result<(), Error> {
+        self.send(&i2c_write_packet(addr7, data))
+    }
+
+    /// I2C write of `wdata` (usually a register number), then read `out.len()` bytes.
+    pub fn i2c_read(&mut self, addr7: u8, wdata: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        let pkt = i2c_read_packet(addr7, wdata, out.len());
+        if self.trace {
+            self.emit(&format!("> {}", hex(&pkt)));
+        }
+        self.transport.write_read(&pkt, out)?;
+        if self.trace {
+            self.emit(&format!("< {}", hex(out)));
+        }
+        Ok(())
+    }
+
     /// Read the 24-bit JEDEC ID (`0x9F`) of the currently selected SPI flash.
     pub fn flash_read_jedec_id(&mut self) -> Result<u32, Error> {
         let mut buf = [0x9F, 0x00, 0x00, 0x00];

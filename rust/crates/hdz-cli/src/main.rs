@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context};
 use ch341::{usb::UsbTransport, Ch341};
 use clap::{Args, Parser, Subcommand};
+use hdzero_core::monitor::{self, Field, Monitor, Settings};
 use hdzero_core::{flash, flash_name, select_flash, Detected, FlashSelect, ProbeReport};
 use runlog::{errln, out};
 
@@ -76,6 +77,101 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Monitor settings over I2C: without options read them; with options change only those
+    Monitor {
+        #[command(flatten)]
+        probe: ProbeArgs,
+
+        #[command(flatten)]
+        set: MonitorSet,
+
+        /// Keep sending the USB heartbeat for this many seconds at the end (watch the screen)
+        #[arg(long, default_value_t = 0, value_name = "SECONDS")]
+        hold: u64,
+    },
+}
+
+#[derive(Args, Default)]
+struct MonitorSet {
+    /// Brightness 0..254 (default 136)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=254))]
+    brightness: Option<u8>,
+    /// Contrast 0..254 (default 86)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=254))]
+    contrast: Option<u8>,
+    /// Saturation 0..254 (default 143)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=254))]
+    saturation: Option<u8>,
+    /// Backlight 1..100 (default 80)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+    backlight: Option<u8>,
+    /// Battery cell count: auto or 2..6 (default auto)
+    #[arg(long, value_parser = parse_cells, value_name = "auto|2..6")]
+    cells: Option<u8>,
+    /// Per-cell warning voltage 2.8..4.2 V (default 2.8)
+    #[arg(long, value_parser = parse_cell_voltage, value_name = "VOLTS")]
+    warn_voltage: Option<u8>,
+    /// OSD on or off (default on)
+    #[arg(long, value_parser = parse_on_off, value_name = "on|off")]
+    osd: Option<u8>,
+    /// Write all upstream defaults first (upstream's "Reset" button); other options override
+    #[arg(long)]
+    defaults: bool,
+}
+
+impl MonitorSet {
+    /// Fields to write, in register order.
+    fn changes(&self) -> Vec<(Field, u8)> {
+        let given = [
+            (Field::Brightness, self.brightness),
+            (Field::Contrast, self.contrast),
+            (Field::Saturation, self.saturation),
+            (Field::Backlight, self.backlight),
+            (Field::CellCount, self.cells),
+            (Field::WarningCellVoltage, self.warn_voltage),
+            (Field::Osd, self.osd),
+        ];
+        given
+            .into_iter()
+            .filter_map(|(f, v)| match (v, self.defaults) {
+                (Some(v), _) => Some((f, v)),
+                (None, true) => Some((f, f.default_value())),
+                (None, false) => None,
+            })
+            .collect()
+    }
+}
+
+fn parse_cells(s: &str) -> Result<u8, String> {
+    let t = s.trim().to_ascii_lowercase();
+    if t == "auto" {
+        return Ok(1);
+    }
+    match t.trim_end_matches('s').parse::<u8>() {
+        Ok(n @ 2..=6) => Ok(n),
+        _ => Err("expected auto or 2..6".into()),
+    }
+}
+
+fn parse_cell_voltage(s: &str) -> Result<u8, String> {
+    let t = s.trim().trim_end_matches(['V', 'v']);
+    let volts: f64 = t
+        .parse()
+        .map_err(|_| "expected volts, e.g. 3.3".to_string())?;
+    let tenths = (volts * 10.0).round();
+    if (28.0..=42.0).contains(&tenths) {
+        Ok(tenths as u8)
+    } else {
+        Err("expected 2.8..4.2 V".into())
+    }
+}
+
+fn parse_on_off(s: &str) -> Result<u8, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => Ok(1),
+        "off" | "0" | "false" | "no" => Ok(0),
+        _ => Err("expected on or off".into()),
+    }
 }
 
 impl Cmd {
@@ -83,6 +179,7 @@ impl Cmd {
         match self {
             Cmd::Probe { .. } => "probe",
             Cmd::Dump { .. } => "dump",
+            Cmd::Monitor { .. } => "monitor",
         }
     }
 }
@@ -196,6 +293,13 @@ fn main() -> ExitCode {
             },
             &mut timings,
         ),
+        Cmd::Monitor { probe, set, hold } => monitor_cmd(
+            cli.verbose,
+            &probe,
+            &set,
+            Duration::from_secs(hold),
+            &mut timings,
+        ),
     };
     timings.summary();
     match result {
@@ -281,6 +385,139 @@ fn probe_cmd(verbose: bool, args: &ProbeArgs, timings: &mut Timings) -> anyhow::
     print_report(&report);
     Ok(if report.detected == Detected::Unknown {
         ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// How long to poll for written monitor settings to show up in the read registers.
+const READBACK_TIMEOUT: Duration = Duration::from_secs(6);
+
+fn print_settings(s: &Settings) {
+    for f in Field::ALL {
+        let v = s.get(f);
+        let note = if f.is_valid(v) {
+            String::new()
+        } else {
+            let (lo, hi) = f.range();
+            format!("  (outside {lo}..{hi}; upstream would replace it with the default)")
+        };
+        out!("  {:<22} {:>6}  (raw {v}){note}", f.name(), f.display(v));
+    }
+}
+
+fn monitor_cmd(
+    verbose: bool,
+    args: &ProbeArgs,
+    set: &MonitorSet,
+    hold: Duration,
+    timings: &mut Timings,
+) -> anyhow::Result<ExitCode> {
+    let mut dev = timings.time("open CH341", None, || open(verbose))?;
+    let report = timings.time("probe", None, || detect(&mut dev, args))?;
+    print_report(&report);
+    if report.detected != Detected::Monitor {
+        bail!("no HDZero Monitor detected (is it powered by its own supply?)");
+    }
+
+    let mut mon = Monitor::attach(&mut dev).context("selecting flash 1")?;
+    std::thread::sleep(monitor::CONNECT_SETTLE);
+
+    // Upstream order: read the settings first, without a heartbeat.
+    let (version, before) = timings.time("read settings", None, || {
+        let v = mon.read_version()?;
+        let s = mon.read_settings()?;
+        Ok((v, s))
+    })?;
+    out!("FPGA version: 0x{version:02X}");
+    out!("settings:");
+    print_settings(&before);
+
+    let changes = set.changes();
+    if changes.is_empty() && hold.is_zero() {
+        // Read-only: no heartbeat, no writes.
+        mon.detach().context("releasing flash mux")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Once the heartbeat runs, the monitor uses all seven write registers, so (like upstream's
+    // `write_setting` on connect) always write the full set: current values, out-of-range ones
+    // replaced by the defaults, plus the requested changes.
+    let mut target = before.sanitized();
+    for f in Field::ALL {
+        if target.get(f) != before.get(f) {
+            out!(
+                "note: {} {} is out of range, writing the default {}",
+                f.name(),
+                before.get(f),
+                f.display(target.get(f))
+            );
+        }
+    }
+    for &(f, v) in &changes {
+        target.set(f, v);
+    }
+    timings.time("write settings", None, || {
+        for f in Field::ALL {
+            if target.get(f) != before.get(f) {
+                out!(
+                    "write {:<22} {} -> {}",
+                    f.name(),
+                    f.display(before.get(f)),
+                    f.display(target.get(f))
+                );
+            }
+        }
+        mon.write_settings(&target)?;
+        mon.heartbeat()?;
+        Ok(())
+    })?;
+
+    // The monitor applies writes with some delay; poll (keeping the heartbeat going) and log it.
+    let t = Instant::now();
+    let mut after = before;
+    let matched = timings.time("read back", None, || {
+        while t.elapsed() < READBACK_TIMEOUT {
+            mon.hold(monitor::HEARTBEAT_PERIOD)?;
+            after = mon.read_settings()?;
+            if after == target {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })?;
+    let failed = if matched {
+        out!("readback OK after {:.1}s", t.elapsed().as_secs_f64());
+        false
+    } else {
+        out!("settings now:");
+        print_settings(&after);
+        for f in Field::ALL {
+            if after.get(f) != target.get(f) {
+                errln!(
+                    "readback mismatch after {:.1}s: {} reads {}, wrote {}",
+                    READBACK_TIMEOUT.as_secs_f64(),
+                    f.name(),
+                    after.get(f),
+                    target.get(f)
+                );
+            }
+        }
+        true
+    };
+
+    if !hold.is_zero() {
+        out!("holding the USB heartbeat for {}s ...", hold.as_secs());
+        timings.time("hold", None, || Ok(mon.hold(hold)?))?;
+        let end = mon.read_settings()?;
+        if end != after {
+            out!("settings after hold:");
+            print_settings(&end);
+        }
+    }
+    mon.detach().context("releasing flash mux")?;
+    Ok(if failed {
+        ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     })
@@ -435,7 +672,7 @@ fn parse_size(s: &str) -> Result<usize, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_size;
+    use super::*;
 
     #[test]
     fn sizes() {
@@ -445,5 +682,30 @@ mod tests {
         assert_eq!(parse_size("1M"), Ok(1 << 20));
         assert!(parse_size("0").is_err());
         assert!(parse_size("abc").is_err());
+    }
+
+    #[test]
+    fn monitor_value_parsers() {
+        assert_eq!(parse_cells("auto"), Ok(1));
+        assert_eq!(parse_cells("4S"), Ok(4));
+        assert!(parse_cells("1").is_err());
+        assert_eq!(parse_cell_voltage("3.3"), Ok(33));
+        assert_eq!(parse_cell_voltage("4.2V"), Ok(42));
+        assert!(parse_cell_voltage("4.3").is_err());
+        assert_eq!(parse_on_off("off"), Ok(0));
+    }
+
+    #[test]
+    fn defaults_with_override() {
+        let set = MonitorSet {
+            defaults: true,
+            backlight: Some(50),
+            ..Default::default()
+        };
+        let c = set.changes();
+        assert_eq!(c.len(), 7);
+        assert_eq!(c[3], (Field::Backlight, 50));
+        assert_eq!(c[0], (Field::Brightness, 136));
+        assert!(MonitorSet::default().changes().is_empty());
     }
 }

@@ -146,9 +146,35 @@ Uses the I2C stream `0xAA` in 32-byte packets with sub-commands:
 | `0x75` | STOP |
 | `0x00` | END of packet |
 
-A read is: START, OUT (address+W, register), START, OUT (address+R), IN, STOP. Read data comes
-back on bulk IN. This matches the open-source `i2c-ch341-usb` drivers. ⚠ The exact packing
-(how ACK/NAK is handled on the last read byte) should be confirmed against a capture.
+Packing decoded from `CH34xStreamI2C` (2026-12-13):
+
+- Packet starts `AA`. Only at I2C speed 0 (20 kHz) does the library insert `4A 4A` (two 10 µs
+  delays) after it; we use speed 1 (`SetStream(0x81)`), so none.
+- Write: `74`, `80|n` + n bytes (address+W first), `75 00`. `0x80|n` with n > 0 returns no ACK
+  status, so a NAK is not detected. Sent with a plain bulk write, no reply.
+- Read (after the write part): `74 81 (addr<<1|1)` (repeated START), `C0|(rlen-1)` to read
+  rlen-1 bytes with ACK (in chunks), then `C0` alone = one byte with NAK, then `75 00`. If the
+  write part was a single byte (address only), the library instead rewrites that byte as
+  address+R, with no repeated START. The device returns exactly rlen bytes on bulk IN.
+- Packets longer than 32 bytes are split with zero padding and a new `AA`; `hdz` only builds
+  single-packet transactions (register access).
+
+`CH341ReadI2C(0, 0x65, reg)` therefore = `AA 74 82 CA reg 74 81 CB C0 75 00` → 1 byte, and
+`CH341WriteI2C(0, 0x65, reg, v)` = `AA 74 83 CA reg v 75 00`. **Verified on hardware
+(2026-12-13, Monitor FPGA version 0x1E):** reads return the Monitor's settings, and writes take
+effect.
+
+Monitor behaviour seen on hardware:
+
+- A read right after connecting returns the Monitor's real settings.
+- After a session with a heartbeat but only one register written, the next session read 0 for
+  brightness, contrast, saturation and OSD (cell count 1, warning 28). So with the heartbeat
+  running, the Monitor appears to use all write registers `0x14..=0x1A`, unwritten ones as 0. This
+  is why upstream writes back all seven values on connect; `hdz` now does the same.
+- Written values reach the read registers after about **2.6 s** (measured with the heartbeat
+  running and polling every 100 ms).
+- Settings written over USB **persist**: they read back unchanged after the session ends and
+  after a power cycle. A plain read (no heartbeat, no writes) changes nothing.
 
 HDZero Monitor: device `0x65`, `write_I2C(dev, reg, byte)` = START, OUT `CA reg byte`, STOP.
 Reads use the register addresses from `docs/ANALYSIS.md` section 3.

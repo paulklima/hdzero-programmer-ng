@@ -1,6 +1,7 @@
 //! HDZero device logic on top of a CH341A.
 
 pub mod flash;
+pub mod monitor;
 
 use std::time::Duration;
 
