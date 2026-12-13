@@ -42,6 +42,10 @@ Dump verification (2026-12-13, `hdz dump`, batched SPI with parallel reads, 119 
   Its target-ID byte at `0x10000` is `0xFF` (never written), consistent with goggle flashing.
 - Interrupting a dump (Ctrl-C) left unread replies in the CH341, so the next runs timed out until
   they were drained. The transport now drains stale replies on open.
+  After that fix the first probe still misread flash 0 as `0xFFFFFF`: the interrupted READ had
+  left CS0 asserted, so the flash took the `9F` ID command as more address bytes. `hdz` now also
+  sends a CS release (`AB B7 20`) right after opening. Verified twice on hardware (2026-12-13):
+  Ctrl-C mid-dump, then `probe` immediately reads all three chips correctly.
 - Speed: one 31-byte reply per USB transfer with blocking libusb reads gives about 3,900 transfers/s
   (119 KiB/s, 137 s per 16 MiB). Queuing several reads (nusb) should be several times faster.
 
