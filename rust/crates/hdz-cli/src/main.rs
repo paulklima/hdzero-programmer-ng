@@ -316,7 +316,12 @@ impl Timings {
         let t = Instant::now();
         let result = f();
         let secs = t.elapsed().as_secs_f64();
-        let status = if result.is_ok() { "" } else { "  (failed)" };
+        // A failed or interrupted step didn't move `bytes`, so no size or speed for it.
+        let (bytes, status) = if result.is_ok() {
+            (bytes, "")
+        } else {
+            (None, "  (failed)")
+        };
         out!("time: {name}: {}{status}", fmt_duration(secs, bytes));
         self.0.push((name.to_string(), bytes, secs));
         result
