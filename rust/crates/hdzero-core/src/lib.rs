@@ -49,6 +49,11 @@ pub const VTX_FLASH_IDS: [u32; 3] = [0xEF4014, 0x5E6014, 0x856014];
 /// JEDEC ID upstream expects on chip 1 of the Monitor.
 pub const MONITOR_FLASH_ID: u32 = 0xEF4018;
 
+/// Flash chips `hdz` may erase and program: the parts HDZero devices are known to use, whose
+/// status-register protection scheme `flash::check_unprotected` understands. Deliberately
+/// separate from `flash_name`, which may name more chips for nicer probe output.
+pub const WRITABLE_FLASH_IDS: [u32; 4] = [0xEF4014, 0x5E6014, 0x856014, 0xEF4018];
+
 /// Human-readable name for known JEDEC IDs.
 pub fn flash_name(id: u32) -> Option<&'static str> {
     match id {

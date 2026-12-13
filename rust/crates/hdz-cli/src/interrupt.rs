@@ -1,12 +1,13 @@
-//! Ctrl-C handling.
+//! Ctrl-C (and, on Unix, SIGTERM/SIGHUP: closing the terminal or losing ssh) handling.
 //!
 //! Without a handler, Ctrl-C kills `hdz` at once: in the middle of an erase or program that
 //! leaves the device without working firmware, and the flash mux stays selected. With it:
 //! - outside a flash write, the first Ctrl-C stops at the next safe point (between read chunks,
 //!   retries, heartbeats), so the normal error path runs and the `Session` guard releases the
 //!   mux; the exit code is 130. A second Ctrl-C quits at once.
-//! - during a flash write (erase + program + verify), Ctrl-C lets the write finish (it takes
-//!   seconds, not minutes) and `hdz` stops right after it. A third Ctrl-C quits at once anyway.
+//! - during a flash write (erase + program + verify), Ctrl-C lets the write finish (VTX about
+//!   1.4 s; Monitor about 30 s for a typical update, up to about 3.4 min with `--rewrite`) and
+//!   `hdz` stops right after it. A third Ctrl-C quits at once anyway.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -64,7 +65,7 @@ pub fn install() {
         }
     });
     if let Err(e) = result {
-        errln!("warning: no Ctrl-C handler ({e}); Ctrl-C will kill hdz immediately");
+        errln!("warning: no Ctrl-C handler ({e}); a Ctrl-C during a flash write is not deferred");
     }
 }
 
@@ -105,7 +106,8 @@ impl Drop for WriteGuard {
 
 /// Enter a flash write. Fails if Ctrl-C was already pressed, so no write starts after it.
 pub fn begin_write() -> Result<WriteGuard, Interrupted> {
-    // Set the flag first, then check: a press in between is seen by one side or the other.
+    check()?;
+    // Set the flag first, then check again: a press in between is seen by one side or the other.
     IN_WRITE.store(true, Ordering::SeqCst);
     let guard = WriteGuard(());
     check()?;

@@ -30,7 +30,8 @@ instability in the Python tool, impossible.
   aarch64 and Windows x86_64, plus `SHA256SUMS`. Each archive holds `hdz`, `LICENSE` and
   `THIRD-PARTY-LICENSES`. None is published yet. No macOS binary for now: GitHub's macOS runners
   are scarce (see "Build on a Mac" below).
-- **Without a Rust toolchain:** every push builds the Linux and Windows archives. Download
+- **Without a Rust toolchain:** every push that touches `rust/` builds the Linux and Windows
+  archives. Download
   `hdz-<target>` from the run's *Artifacts* in the repo's Actions tab ("Rust" workflow).
   Maintainers can get a macOS build (one universal binary for Apple Silicon and Intel) by starting
   the "Rust" workflow by hand: Actions tab → Rust → Run workflow.
@@ -49,7 +50,9 @@ instability in the Python tool, impossible.
   ```
 - **Build natively:** `cd rust && cargo build --release --locked -p hdz-cli` (needs Rust and a C
   compiler, because libusb and ring contain C code). `rust/rust-toolchain.toml` pins the Rust
-  version; rustup installs it automatically.
+  version; with rustup, the right version is installed automatically (distribution or Homebrew
+  Rust without rustup ignores the file). The file also lists the `wasm32-unknown-unknown`
+  target, which rustup downloads too (needed for the planned web flasher).
 
 ### Build on a Mac
 
@@ -112,13 +115,21 @@ result: HDZero VTX (all three chips report 0xEF4014)
 Exit codes (all commands): 0 = success, 1 = error, 2 = invalid command line (clap), 3 = `probe`
 found no known device, 130 = stopped with Ctrl-C.
 
-**Ctrl-C** is safe. Outside a flash write, `hdz` stops at the next safe point (within about half
-a second), releases the flash chips and exits with 130; a second Ctrl-C quits at once. During a
-flash write (erase, program, verify; a few seconds for the VTX, up to about 30 s for a Monitor
-update) it lets the write finish and stops right after it. Ctrl-C during the backup read stops
-before anything is written. A third Ctrl-C during a write quits at once anyway; the device then
-needs to be flashed again (it isn't bricked: the backup restores it). With `--wait`, opening the adapter is retried too, so you can start `hdz`
-before plugging it in.
+With `--wait`, opening the adapter is retried too, so you can start `hdz` before plugging it in.
+
+**Ctrl-C** is safe:
+- Outside a flash write, `hdz` stops at the next safe point, releases the flash chips and exits
+  with 130. Reads are checked about every half second; a running download only stops when it
+  ends or times out (after 5 min at most). A second Ctrl-C quits at once.
+- During a flash write (erase, program, verify) it lets the write finish and stops right after
+  it. Measured: about 1.4 s for the VTX, about 30 s for a typical Monitor update (17 blocks);
+  `flash-monitor --rewrite` (all ~127 blocks) takes about 3.4 min. `hdz` prints the expected
+  time when the write starts.
+- Ctrl-C during the backup read stops before anything is written.
+- A third Ctrl-C during a write quits at once anyway; the device then needs to be flashed again
+  (it isn't bricked: the backup restores it).
+- On Linux and macOS, closing the terminal or losing an ssh connection (SIGHUP) and `kill`
+  (SIGTERM) are treated like Ctrl-C, so they also wait for a running write.
 
 Probe options: `--wait SECONDS`, and `--settle-ms MS` (default 20), the delay after each mux
 switch before the JEDEC ID is read.
