@@ -163,6 +163,74 @@ pub fn check_chip_unprotected<T: Transport>(
     Ok(())
 }
 
+/// One chip of a Monitor update: what to write where.
+#[derive(Clone, Copy, Debug)]
+pub struct ChipWrite<'a> {
+    pub chip: FlashSelect,
+    pub jedec: u32,
+    /// The whole region the image covers (see [`wanted_region`]).
+    pub wanted: &'a [u8],
+    /// 64 KiB blocks to rewrite; empty = chip untouched.
+    pub blocks: &'a [usize],
+}
+
+/// A chip of an update was refused or failed. `index` is its position in the update (0..3).
+#[derive(Debug)]
+pub struct ChipError {
+    pub index: usize,
+    pub error: FlashError,
+}
+
+impl std::fmt::Display for ChipError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "chip {}: {}", self.index, self.error)
+    }
+}
+
+impl std::error::Error for ChipError {}
+
+/// Every check that can refuse a chip (known part, image fits, no write protection), for all
+/// chips that will be written, *before* anything is erased. The single place for these
+/// checks: the dry run calls it, and [`write_update`] calls it before its first erase, so a
+/// refusal can never leave some chips updated and others not.
+pub fn preflight<T: Transport>(dev: &mut Ch341<T>, writes: &[ChipWrite]) -> Result<(), ChipError> {
+    for (index, w) in writes.iter().enumerate() {
+        if w.blocks.is_empty() {
+            continue;
+        }
+        let err = |error| ChipError { index, error };
+        let capacity = flash::write_capacity(w.jedec).map_err(err)?;
+        if w.wanted.len() > capacity {
+            return Err(err(FlashError::TooLarge {
+                need: w.wanted.len(),
+                capacity,
+            }));
+        }
+        check_chip_unprotected(dev, w.chip, w.jedec).map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Write a whole Monitor update: [`preflight`] for all chips, then each chip's blocks.
+/// `progress(index, done, total)` reports per chip.
+pub fn write_update<T: Transport>(
+    dev: &mut Ch341<T>,
+    writes: &[ChipWrite],
+    mut progress: impl FnMut(usize, usize, usize),
+) -> Result<(), ChipError> {
+    preflight(dev, writes)?;
+    for (index, w) in writes.iter().enumerate() {
+        if w.blocks.is_empty() {
+            continue;
+        }
+        write_chip(dev, w.chip, w.jedec, w.wanted, w.blocks, |d, t| {
+            progress(index, d, t)
+        })
+        .map_err(|error| ChipError { index, error })?;
+    }
+    Ok(())
+}
+
 /// Outcome of [`first_unstable_block`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reread {
@@ -239,6 +307,90 @@ mod tests {
         let sim = dev.into_inner();
         assert_eq!(sim.mux, Some(0xC2));
         assert!(sim.log.iter().any(|l| l == "mux C8"));
+    }
+
+    /// Any chip refused in preflight: no erase or program reaches *any* chip (the ordering that
+    /// review rounds 2 (N4) and 3 (M1) found broken for two different checks).
+    #[test]
+    fn update_refusals_happen_before_the_first_erase() {
+        let region = vec![0x5Au8; 2 * BLOCK_SIZE];
+        let big = vec![0x5Au8; 2 << 20]; // 2 MiB: larger than a W25Q80
+                                         // (jedec per chip, wanted per chip, refused chip index or None)
+        type Case<'a> = ([u32; 3], [&'a [u8]; 3], Option<usize>);
+        let cases: [Case; 4] = [
+            (
+                [0xEF4014, 0xEF4018, 0xEF4018],
+                [&region, &region, &region],
+                None,
+            ),
+            (
+                [0xEF4014, 0xEF4018, 0xC22018],
+                [&region, &region, &region],
+                Some(2),
+            ), // unknown part
+            (
+                [0xEF4014, 0xEF4018, 0xEF4014],
+                [&region, &region, &big],
+                Some(2),
+            ), // too large
+            (
+                [0xFFFFFF, 0xEF4018, 0xEF4018],
+                [&region, &region, &region],
+                Some(0),
+            ), // no answer
+        ];
+        for (ids, wanted, refused) in cases {
+            let mut dev = Ch341::new(SimFlash::new(16 << 20, 0xEF4018));
+            let blocks = [0usize, 1];
+            let writes: Vec<ChipWrite> = (0..3)
+                .map(|i| ChipWrite {
+                    chip: FlashSelect::CHIPS[i],
+                    jedec: ids[i],
+                    wanted: wanted[i],
+                    blocks: &blocks,
+                })
+                .collect();
+            let r = write_update(&mut dev, &writes, |_, _, _| {});
+            let sim = dev.into_inner();
+            let writes_seen = sim
+                .log
+                .iter()
+                .filter(|l| l.starts_with("erase") || l.starts_with("program"))
+                .count();
+            match refused {
+                None => {
+                    r.unwrap();
+                    assert!(writes_seen > 0);
+                }
+                Some(index) => {
+                    assert_eq!(r.unwrap_err().index, index, "{ids:06X?}");
+                    assert_eq!(writes_seen, 0, "{ids:06X?}: {:?}", sim.log);
+                }
+            }
+            // Released, or never selected (refused before any USB traffic).
+            assert!(
+                matches!(sim.mux, None | Some(0xC2)),
+                "{ids:06X?}: {:?}",
+                sim.mux
+            );
+        }
+    }
+
+    #[test]
+    fn protected_chip_is_refused_before_any_erase() {
+        let region = vec![0x5Au8; BLOCK_SIZE];
+        let mut sim = SimFlash::new(16 << 20, 0xEF4018);
+        sim.status = 0x1C; // BP bits: the (shared) sim chip is protected for every position
+        let mut dev = Ch341::new(sim);
+        let writes = [ChipWrite {
+            chip: FlashSelect::Chip1,
+            jedec: 0xEF4018,
+            wanted: &region,
+            blocks: &[0],
+        }];
+        let err = write_update(&mut dev, &writes, |_, _, _| {}).unwrap_err();
+        assert!(matches!(err.error, FlashError::Protected(_)), "{err}");
+        assert!(!dev.into_inner().log.iter().any(|l| l.starts_with("erase")));
     }
 
     #[test]

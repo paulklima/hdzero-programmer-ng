@@ -1,0 +1,25 @@
+#!/bin/sh
+# Process checks from retro 2 (enable with: git config core.hooksPath .githooks).
+#  1. Commits touching a flash write path need a "Deviations from upstream:" section (or
+#     "Deviations from upstream: none").
+#  2. Commits that add/change a CLI flag or a pub const must also touch a .md file, unless the
+#     message says "Docs: unchanged" with a reason.
+msg="$1"
+staged=$(git diff --cached --name-only)
+
+if echo "$staged" | grep -qE '^rust/crates/hdzero-core/src/(flash|vtx|monitor_fw)\.rs$'; then
+    if ! grep -q '^Deviations from upstream' "$msg"; then
+        echo "commit-msg: write-path file changed; add a 'Deviations from upstream:' section" >&2
+        echo "            (or 'Deviations from upstream: none')." >&2
+        exit 1
+    fi
+fi
+
+if git diff --cached -U0 -- 'rust/*.rs' | grep -qE '^\+.*(#\[arg\(|pub const )'; then
+    if ! echo "$staged" | grep -q '\.md$' && ! grep -q '^Docs: unchanged' "$msg"; then
+        echo "commit-msg: a CLI flag or pub const changed but no .md file is staged;" >&2
+        echo "            update the docs, or add 'Docs: unchanged (<reason>)'." >&2
+        exit 1
+    fi
+fi
+exit 0

@@ -63,7 +63,8 @@ using `sudo`; there is no udev rule on the host yet. Optional: `git config core.
 
 ## Definition of done (Rust/web changes)
 
-These rules come from review round 1 (`docs/reviews/2026-12-13-*`), where each one was broken.
+These rules come from the review rounds and retros (`docs/reviews/`, `docs/retros/`), where each
+one was broken.
 
 1. **Safety decisions are pure functions with table tests.** This covers anything that decides
    whether to write, what to write, or what to accept. The table needs rows for the unknown and
@@ -76,18 +77,32 @@ These rules come from review round 1 (`docs/reviews/2026-12-13-*`), where each o
 5. **Files are written through `hdz-cli/src/safefs.rs` only.** Never `fs::write` or
    `File::create`, because `hdz` runs as root.
 6. **Docs in the same commit.** For every changed flag, default, number or status, `grep -rn` the
-   READMEs, `docs/` and this file and update them. Numbers come from the code or a measurement,
-   never from memory.
+   READMEs, `docs/` and this file and update them *in that commit*, not a later one. Numbers
+   come from the "Measured values" table in `docs/CH341-PROTOCOL.md` (each with its log file),
+   always with the worst case (e.g. `--rewrite`), never from memory or a single typical run.
 7. **CI parity.** `make check` passes, and new targets or features are added to the CI matrix.
+8. **Every refusal happens before the first erase.** Write preconditions live in one place
+   (`monitor_fw::preflight`; `vtx::write_image` checks before erasing), are called by the dry
+   run too, and are tested by asserting *zero* erase/program operations when any chip is
+   refused. *(Round 2 N4 and round 3 M1: the same ordering bug for two different checks.)*
+9. **Fix the pattern, not the instance.** When fixing a review finding, grep for the same
+   pattern elsewhere and list the places checked in the commit message.
 
 ## Before a hardware write test
 
-- Write a list of deviations from upstream's behaviour (what we do differently, and why) in the
-  commit message or PR text.
+- Write the list of deviations from upstream's behaviour (what we do differently, and why) in the
+  commit message yourself, before the review, under a line `Deviations from upstream:` (the
+  `commit-msg` hook checks for it on write-path files).
 - Run a clean-context review subagent (`.claude/agents/code-reviewer.md`) on the write path and
-  fix its findings first.
+  fix its findings first. The reviewed range must reach the commit under test: fix commits for
+  a review get a (short) re-review before they go to hardware.
 - Write down the dry-run command the user runs first, how to restore if it goes wrong, and what
-  output to expect.
+  output to expect. Check the plan itself:
+  - every timed user action needs a window of at least 5 s (a 1.4 s VTX write is not a Ctrl-C
+    target);
+  - check the state the step assumes (files in `hdz-dumps/`, flags such as `--force`);
+  - a restore line for every `--write` step.
+- Questions the reviewer leaves for the user go to the user, not decided by the agent.
 
 ## Reviews and retros
 

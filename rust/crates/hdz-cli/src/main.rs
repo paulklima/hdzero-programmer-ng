@@ -1445,14 +1445,18 @@ fn flash_monitor_cmd(
     }
     select_flash(&mut dev, FlashSelect::Release)?;
 
-    // Every chip that will be written must be unprotected before the first erase (otherwise a
-    // protected chip 2 would be found only after chips 0 and 1 were updated).
-    for (i, p) in plans.iter().enumerate() {
-        if !p.blocks.is_empty() {
-            monitor_fw::check_chip_unprotected(&mut dev, p.chip, p.jedec)
-                .with_context(|| format!("chip {i}: checking write protection"))?;
-        }
-    }
+    // All refusal checks for all chips, in the dry run too; write_update repeats them before its
+    // first erase.
+    let writes: Vec<monitor_fw::ChipWrite> = plans
+        .iter()
+        .map(|p| monitor_fw::ChipWrite {
+            chip: p.chip,
+            jedec: p.jedec,
+            wanted: &p.wanted,
+            blocks: &p.blocks,
+        })
+        .collect();
+    monitor_fw::preflight(&mut dev, &writes).context("pre-write checks")?;
 
     let total_blocks: usize = plans.iter().map(|p| p.blocks.len()).sum();
     if total_blocks == 0 {
@@ -1517,37 +1521,37 @@ fn flash_monitor_cmd(
         "writing {total} block(s), expected about {}; do not unplug or power off the Monitor ...",
         fmt_eta(total * flash::BLOCK_SIZE)
     );
-    for (i, p) in plans.iter().enumerate() {
-        if p.blocks.is_empty() {
-            continue;
-        }
-        let label = format!("chip {i} write+verify");
-        let start = Instant::now();
-        let mut last: Option<Instant> = None;
-        let result = timings.time(&label, Some(p.blocks.len() * flash::BLOCK_SIZE), || {
-            let r =
-                monitor_fw::write_chip(&mut dev, p.chip, p.jedec, &p.wanted, &p.blocks, |d, t| {
-                    if d == t || last.is_none_or(|l| l.elapsed() >= Duration::from_millis(250)) {
-                        last = Some(Instant::now());
-                        eprint!(
-                            "\r{label}: {:5.1}%  {:.0}s   ",
-                            d as f64 * 100.0 / t.max(1) as f64,
-                            start.elapsed().as_secs_f64()
-                        );
-                        let _ = std::io::stderr().flush();
-                    }
-                });
-            eprintln!();
-            Ok(r?)
+    let start = Instant::now();
+    let mut last: Option<(usize, Instant)> = None;
+    let result = timings.time("write + verify", Some(total * flash::BLOCK_SIZE), || {
+        let r = monitor_fw::write_update(&mut dev, &writes, |chip, d, t| {
+            let due = match last {
+                Some((c, at)) => c != chip || d == t || at.elapsed() >= Duration::from_millis(250),
+                None => true,
+            };
+            if due {
+                if matches!(last, Some((c, _)) if c != chip) {
+                    eprintln!();
+                }
+                last = Some((chip, Instant::now()));
+                eprint!(
+                    "\rchip {chip} write+verify: {:5.1}%  {:.0}s   ",
+                    d as f64 * 100.0 / t.max(1) as f64,
+                    start.elapsed().as_secs_f64()
+                );
+                let _ = std::io::stderr().flush();
+            }
         });
-        if let Err(e) = result {
-            errln!(
-                "FAILED on chip {i}: {e:#}\nDon't power-cycle the Monitor yet: retry the same \
-                 command, or restore the backup with:\n  hdz flash-monitor {} --write",
-                backup_path.display()
-            );
-            return Ok(ExitCode::FAILURE);
-        }
+        eprintln!();
+        Ok(r?)
+    });
+    if let Err(e) = result {
+        errln!(
+            "FAILED: {e:#}\nDon't power-cycle the Monitor yet: retry the same command, or restore \
+             the backup with:\n  hdz flash-monitor {} --write",
+            backup_path.display()
+        );
+        return Ok(ExitCode::FAILURE);
     }
     out!("done: Monitor firmware written and verified. Power-cycle the Monitor.");
     out!(
