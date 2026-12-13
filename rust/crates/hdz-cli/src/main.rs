@@ -748,9 +748,13 @@ fn monitor_cmd(
         out!("holding the USB heartbeat for {}s ...", hold.as_secs());
         timings.time("hold", None, || {
             let start = Instant::now();
-            while start.elapsed() < hold {
+            loop {
+                let left = hold.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    break;
+                }
                 interrupt::check()?;
-                mon.hold(monitor::HEARTBEAT_PERIOD.min(hold - start.elapsed()))?;
+                mon.hold(monitor::HEARTBEAT_PERIOD.min(left))?;
             }
             Ok(())
         })?;
@@ -1192,7 +1196,10 @@ fn flash_vtx_cmd(
                 )
             })?;
             let version = opts.version.as_deref().unwrap_or("latest");
+            // Hand the flash back to the VTX while the network is in use.
+            select_flash(&mut dev, FlashSelect::Release)?;
             let i = download_vtx(version, t, &opts.out)?;
+            select_flash(&mut dev, FlashSelect::Chip0)?;
             check_vtx_header(&i, opts.allow_unknown_file)?;
             i
         }
@@ -1383,8 +1390,10 @@ fn flash_monitor_cmd(
             continue;
         }
         let wanted = monitor_fw::wanted_region(part);
-        let capacity = flash::capacity_from_jedec(report.ids[i])
-            .with_context(|| format!("chip {i}: unknown flash 0x{:06X}", report.ids[i]))?;
+        // Only known chips, checked here for every chip of the update, so even the dry run
+        // refuses an unknown part and no chip is written if any of them is unknown.
+        let capacity = flash::write_capacity(report.ids[i])
+            .with_context(|| format!("chip {i}: flash 0x{:06X}", report.ids[i]))?;
         if wanted.len() > capacity {
             bail!(
                 "chip {i}: image needs {} but the flash holds {}",
@@ -1465,13 +1474,15 @@ fn flash_monitor_cmd(
             if p.blocks.is_empty() {
                 continue;
             }
-            if let Some(addr) =
-                monitor_fw::first_unstable_block(&mut dev, p.chip, &p.current, &p.blocks)?
-            {
-                bail!(
+            match monitor_fw::first_unstable_block(&mut dev, p.chip, &p.current, &p.blocks, || {
+                interrupt::check().is_ok()
+            })? {
+                monitor_fw::Reread::Stable => {}
+                monitor_fw::Reread::Stopped => return Err(interrupt::Interrupted.into()),
+                monitor_fw::Reread::Unstable(addr) => bail!(
                     "chip {i}: two reads of block 0x{addr:06X} differ; not writing. Retry; if it \
                      persists, check power and cable"
-                );
+                ),
             }
         }
         Ok(())
@@ -1496,7 +1507,11 @@ fn flash_monitor_cmd(
     // From here on, Ctrl-C lets the write of all chips finish (see interrupt.rs): stopping
     // between chips would leave mixed firmware versions.
     let _writing = interrupt::begin_write()?;
-    out!("writing; do not unplug or power off the Monitor ...");
+    let total: usize = plans.iter().map(|p| p.blocks.len()).sum();
+    out!(
+        "writing {total} block(s), expected about {}; do not unplug or power off the Monitor ...",
+        fmt_eta(total * flash::BLOCK_SIZE)
+    );
     for (i, p) in plans.iter().enumerate() {
         if p.blocks.is_empty() {
             continue;
@@ -1569,6 +1584,18 @@ impl PhasePrinter {
             done as f64 * 100.0 / total.max(1) as f64
         );
         let _ = std::io::stderr().flush();
+    }
+}
+
+/// Measured Monitor write + verify rate (896 KiB in 22.1 s on 2026-12-13), for the ETA.
+const WRITE_VERIFY_BYTES_PER_SEC: usize = 40 * 1024;
+
+fn fmt_eta(bytes: usize) -> String {
+    let secs = bytes.div_ceil(WRITE_VERIFY_BYTES_PER_SEC);
+    if secs < 120 {
+        format!("{secs} s")
+    } else {
+        format!("{:.1} min", secs as f64 / 60.0)
     }
 }
 
@@ -1798,6 +1825,12 @@ mod tests {
         let is_mux = |p: &Vec<u8>, v: u8| p.len() > 3 && p[..3] == [0xA1, 0x6A, 0x03] && p[3] == v;
         assert!(is_mux(&log[0], 0x43), "{log:02X?}");
         assert!(is_mux(log.last().unwrap(), 0xC2), "{log:02X?}");
+    }
+
+    #[test]
+    fn write_eta() {
+        assert_eq!(fmt_eta(17 * flash::BLOCK_SIZE), "28 s"); // measured: 27 s
+        assert_eq!(fmt_eta(127 * flash::BLOCK_SIZE), "3.4 min"); // --rewrite, all blocks
     }
 
     #[test]

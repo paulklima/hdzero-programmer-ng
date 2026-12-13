@@ -146,14 +146,15 @@ pub fn write_chip<T: Transport>(
     Ok(())
 }
 
-/// Check one chip for write protection (select, check, release). Run this for every chip of an
-/// update *before* the first erase, so a protected chip 2 doesn't leave chips 0 and 1 updated
-/// and chip 2 old.
+/// Check that one chip may be written: a known part (`WRITABLE_FLASH_IDS`) without write
+/// protection (select, check, release). Run this for every chip of an update *before* the first
+/// erase, so an unknown or protected chip 2 doesn't leave chips 0 and 1 updated and chip 2 old.
 pub fn check_chip_unprotected<T: Transport>(
     dev: &mut Ch341<T>,
     chip: FlashSelect,
     jedec: u32,
 ) -> Result<(), FlashError> {
+    flash::write_capacity(jedec)?;
     select_flash(dev, chip)?;
     let result = flash::check_unprotected(dev, jedec);
     let release = select_flash(dev, FlashSelect::Release);
@@ -162,19 +163,33 @@ pub fn check_chip_unprotected<T: Transport>(
     Ok(())
 }
 
+/// Outcome of [`first_unstable_block`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reread {
+    /// Both reads agree.
+    Stable,
+    /// The block at this address read differently.
+    Unstable(usize),
+    /// `keep_going` returned false (e.g. Ctrl-C) before all blocks were compared.
+    Stopped,
+}
+
 /// Read `blocks` of one chip again and compare them with `current` (an earlier read of the
-/// region starting at 0). Returns the address of the first block that differs, or `None` if the
-/// two reads agree. These are the bytes the backup must get right, and two identical reads show
-/// the connection is reliable. Releases the mux.
+/// region starting at 0). These are the bytes the backup must get right, and two identical reads
+/// show the connection is reliable. `keep_going` is asked before each block. Releases the mux.
 pub fn first_unstable_block<T: Transport>(
     dev: &mut Ch341<T>,
     chip: FlashSelect,
     current: &[u8],
     blocks: &[usize],
-) -> Result<Option<usize>, ch341::Error> {
+    mut keep_going: impl FnMut() -> bool,
+) -> Result<Reread, ch341::Error> {
     select_flash(dev, chip)?;
     let result = (|| {
         for &b in blocks {
+            if !keep_going() {
+                return Ok(Reread::Stopped);
+            }
             let start = b * BLOCK_SIZE;
             let end = (start + BLOCK_SIZE).min(current.len());
             if start >= end {
@@ -183,10 +198,10 @@ pub fn first_unstable_block<T: Transport>(
             let mut again = vec![0u8; end - start];
             flash::read(dev, start as u32, &mut again, |_| {})?;
             if again[..] != current[start..end] {
-                return Ok(Some(start));
+                return Ok(Reread::Unstable(start));
             }
         }
-        Ok(None)
+        Ok(Reread::Stable)
     })();
     let release = select_flash(dev, FlashSelect::Release);
     let found = result?;
@@ -207,16 +222,33 @@ mod tests {
         }
         let mut current = sim.mem[..4 * BLOCK_SIZE].to_vec();
         let mut dev = Ch341::new(sim);
-        let r = first_unstable_block(&mut dev, FlashSelect::Chip2, &current, &[1, 3]);
-        assert_eq!(r.unwrap(), None);
+        let r = first_unstable_block(&mut dev, FlashSelect::Chip2, &current, &[1, 3], || true);
+        assert_eq!(r.unwrap(), Reread::Stable);
         // A byte in block 3 read differently the first time: found. Block 2 is not checked.
         current[2 * BLOCK_SIZE] ^= 1;
         current[3 * BLOCK_SIZE + 5] ^= 1;
-        let r = first_unstable_block(&mut dev, FlashSelect::Chip2, &current, &[1, 3]);
-        assert_eq!(r.unwrap(), Some(3 * BLOCK_SIZE));
+        let r = first_unstable_block(&mut dev, FlashSelect::Chip2, &current, &[1, 3], || true);
+        assert_eq!(r.unwrap(), Reread::Unstable(3 * BLOCK_SIZE));
+        // Stopped after the first block: block 3 is never compared.
+        let mut asked = 0;
+        let r = first_unstable_block(&mut dev, FlashSelect::Chip2, &current, &[1, 3], || {
+            asked += 1;
+            asked == 1
+        });
+        assert_eq!(r.unwrap(), Reread::Stopped);
         let sim = dev.into_inner();
         assert_eq!(sim.mux, Some(0xC2));
         assert!(sim.log.iter().any(|l| l == "mux C8"));
+    }
+
+    #[test]
+    fn precheck_refuses_unknown_chip_without_touching_it() {
+        // E.g. a Monitor revision with an MX25L128 on chip 2: refused before any SPI traffic.
+        let mut dev = Ch341::new(SimFlash::new(16 << 20, 0xC22018));
+        let err = check_chip_unprotected(&mut dev, FlashSelect::Chip2, 0xC22018).unwrap_err();
+        assert!(matches!(err, FlashError::UnknownChip(0xC22018)), "{err:?}");
+        let sim = dev.into_inner();
+        assert!(sim.log.is_empty(), "{:?}", sim.log);
     }
 
     #[test]

@@ -86,6 +86,9 @@ fn agent() -> ureq::Agent {
     let _ = rustls::crypto::ring::default_provider().install_default();
     ureq::Agent::config_builder()
         .user_agent(concat!("hdz/", env!("CARGO_PKG_VERSION")))
+        // Bounded, so a stalled network can't hang hdz (Ctrl-C is only checked between steps).
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_global(Some(std::time::Duration::from_secs(300)))
         .build()
         .into()
 }
@@ -126,6 +129,12 @@ pub fn list(repo: &str) -> anyhow::Result<Vec<Release>> {
         releases.extend(batch);
         if last {
             break;
+        }
+        if page == MAX_PAGES {
+            out!(
+                "note: only the newest {} releases of {repo} were read",
+                releases.len()
+            );
         }
     }
     releases.retain(|r| !r.draft);
@@ -216,6 +225,10 @@ pub fn fetch_asset(
                 out!("firmware: {} (cached, {how})", path.display());
                 return Ok(path);
             }
+            out!(
+                "cached {} failed the SHA-256 check; downloading again",
+                asset.name
+            );
         }
     }
     out!(

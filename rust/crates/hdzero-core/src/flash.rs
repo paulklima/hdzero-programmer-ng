@@ -171,11 +171,10 @@ pub fn check_unprotected<T: Transport>(dev: &mut Ch341<T>, jedec: u32) -> Result
     Ok(())
 }
 
-/// Capacity of a flash chip we may write to. Only the parts HDZero devices are known to use
-/// (`crate::flash_name`): their status-register protection scheme is the one
-/// `check_unprotected` understands. A plausible-looking but unknown ID is refused.
+/// Capacity of a flash chip we may write to (`crate::WRITABLE_FLASH_IDS` only). A
+/// plausible-looking but unknown ID is refused.
 pub fn write_capacity(jedec: u32) -> Result<usize, FlashError> {
-    if crate::flash_name(jedec).is_none() {
+    if !crate::WRITABLE_FLASH_IDS.contains(&jedec) {
         return Err(FlashError::UnknownChip(jedec));
     }
     capacity_from_jedec(jedec).ok_or(FlashError::UnknownChip(jedec))

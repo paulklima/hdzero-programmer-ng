@@ -39,6 +39,17 @@ jobs:
       # rust/rust-toolchain.toml pins the version (same as the Docker image of `make check`).
       - name: Toolchain
         run: rustc --version && cargo clippy --version
+      - name: Rust version pinned consistently
+        working-directory: .
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust/rust-toolchain.toml)
+          echo "rust-toolchain.toml: $v"
+          grep -qx "FROM rust:$v-bookworm" rust/Dockerfile \
+            || { echo "::error::rust/Dockerfile does not use rust:$v-bookworm"; exit 1; }
+          n=$(grep -o "rust:[0-9.]*-bookworm" .github/workflows/rust-build.yml | sort -u)
+          [ "$n" = "rust:$v-bookworm" ] \
+            || { echo "::error::rust-build.yml containers ($n) differ from $v"; exit 1; }
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
