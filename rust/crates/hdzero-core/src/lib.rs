@@ -14,7 +14,8 @@ pub enum FlashSelect {
 }
 
 impl FlashSelect {
-    pub const CHIPS: [FlashSelect; 3] = [FlashSelect::Chip0, FlashSelect::Chip1, FlashSelect::Chip2];
+    pub const CHIPS: [FlashSelect; 3] =
+        [FlashSelect::Chip0, FlashSelect::Chip1, FlashSelect::Chip2];
 
     /// `iSetDataOut` value used by upstream.
     pub const fn data(self) -> u32 {
@@ -56,7 +57,9 @@ pub fn flash_name(id: u32) -> Option<&'static str> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Detected {
     /// All three chips report the same known VTX flash ID (upstream `connect_vtx`).
-    Vtx { flash_id: u32 },
+    Vtx {
+        flash_id: u32,
+    },
     /// Chip 1 reports the Monitor flash ID (upstream `connect_monitor`).
     Monitor,
     Unknown,
@@ -116,7 +119,9 @@ mod tests {
             Ok(data.len())
         }
         fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-            let Some(r) = self.reads.pop_front() else { return Ok(0) };
+            let Some(r) = self.reads.pop_front() else {
+                return Ok(0);
+            };
             buf[..r.len()].copy_from_slice(&r);
             Ok(r.len())
         }
@@ -124,7 +129,10 @@ mod tests {
 
     fn id_reply(id: u32) -> Vec<u8> {
         let b = id.to_be_bytes();
-        [0xFF, b[1], b[2], b[3]].iter().map(|x| x.reverse_bits()).collect()
+        [0xFF, b[1], b[2], b[3]]
+            .iter()
+            .map(|x| x.reverse_bits())
+            .collect()
     }
 
     fn probe_with(ids: [u32; 3]) -> (ProbeReport, Vec<Vec<u8>>) {
@@ -141,7 +149,11 @@ mod tests {
     fn detects_vtx_and_sends_expected_mux_sequence() {
         let (report, writes) = probe_with([0x856014; 3]);
         assert_eq!(report.detected, Detected::Vtx { flash_id: 0x856014 });
-        let mux: Vec<u8> = writes.iter().filter(|w| w[0] == 0xA1).map(|w| w[3]).collect();
+        let mux: Vec<u8> = writes
+            .iter()
+            .filter(|w| w[0] == 0xA1)
+            .map(|w| w[3])
+            .collect();
         assert_eq!(mux, vec![0x43, 0x83, 0xC8, 0xC2]);
         assert_eq!(writes[0], vec![0xAA, 0x61, 0x00]);
     }

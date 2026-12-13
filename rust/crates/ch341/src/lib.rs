@@ -46,7 +46,10 @@ pub struct Ch341<T: Transport> {
 
 impl<T: Transport> Ch341<T> {
     pub fn new(transport: T) -> Self {
-        Self { transport, trace: false }
+        Self {
+            transport,
+            trace: false,
+        }
     }
 
     /// Print every packet to stderr (`>` = to device, `<` = from device).
@@ -64,7 +67,10 @@ impl<T: Transport> Ch341<T> {
         }
         let written = self.transport.write(data)?;
         if written != data.len() {
-            return Err(Error::ShortWrite { written, expected: data.len() });
+            return Err(Error::ShortWrite {
+                written,
+                expected: data.len(),
+            });
         }
         Ok(())
     }
@@ -75,7 +81,10 @@ impl<T: Transport> Ch341<T> {
         while got < buf.len() {
             let n = self.transport.read(&mut packet)?;
             if n == 0 {
-                return Err(Error::ShortRead { got, expected: buf.len() });
+                return Err(Error::ShortRead {
+                    got,
+                    expected: buf.len(),
+                });
             }
             let take = n.min(buf.len() - got);
             buf[got..got + take].copy_from_slice(&packet[..take]);
@@ -128,7 +137,10 @@ impl<T: Transport> Ch341<T> {
 }
 
 fn hex(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+    data.iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -148,7 +160,9 @@ mod tests {
             Ok(data.len())
         }
         fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-            let Some(r) = self.reads.pop_front() else { return Ok(0) };
+            let Some(r) = self.reads.pop_front() else {
+                return Ok(0);
+            };
             buf[..r.len()].copy_from_slice(&r);
             Ok(r.len())
         }
@@ -193,7 +207,16 @@ mod tests {
     fn missing_reply_is_an_error_and_cs_is_released() {
         let mut dev = Ch341::new(Mock::default());
         let err = dev.flash_read_jedec_id().unwrap_err();
-        assert!(matches!(err, Error::ShortRead { got: 0, expected: 4 }));
-        assert_eq!(dev.into_inner().writes.last().unwrap(), &vec![0xAB, 0xB7, 0x20]);
+        assert!(matches!(
+            err,
+            Error::ShortRead {
+                got: 0,
+                expected: 4
+            }
+        ));
+        assert_eq!(
+            dev.into_inner().writes.last().unwrap(),
+            &vec![0xAB, 0xB7, 0x20]
+        );
     }
 }

@@ -62,12 +62,16 @@ fn probe(verbose: bool, wait: Duration, settle: Duration) -> anyhow::Result<Exit
     let mut attempts = 0u32;
     let report: ProbeReport = loop {
         attempts += 1;
-        let report = hdzero_core::probe_with_settle(&mut dev, settle).context("probing flash chips")?;
+        let report =
+            hdzero_core::probe_with_settle(&mut dev, settle).context("probing flash chips")?;
         if report.detected != Detected::Unknown || Instant::now() >= deadline {
             break report;
         }
         if attempts == 1 {
-            eprintln!("no device detected yet, retrying for up to {}s ...", wait.as_secs());
+            eprintln!(
+                "no device detected yet, retrying for up to {}s ...",
+                wait.as_secs()
+            );
             // Only trace the first attempt; the retries would flood the terminal.
             dev.set_trace(false);
         }
@@ -78,7 +82,10 @@ fn probe(verbose: bool, wait: Duration, settle: Duration) -> anyhow::Result<Exit
     }
 
     for (i, id) in report.ids.iter().enumerate() {
-        println!("flash {i}: 0x{id:06X}  {}", flash_name(*id).unwrap_or("unknown"));
+        println!(
+            "flash {i}: 0x{id:06X}  {}",
+            flash_name(*id).unwrap_or("unknown")
+        );
     }
     match report.detected {
         Detected::Vtx { flash_id } => {

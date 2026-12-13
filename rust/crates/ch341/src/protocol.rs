@@ -53,7 +53,12 @@ pub fn set_stream_packet(mode: u8) -> [u8; 3] {
 
 /// Pull CS0 low (and drive D0–D5 as outputs).
 pub fn cs_assert_packet() -> [u8; 4] {
-    [CMD_UIO_STREAM, UIO_OUT | UIO_CS0_ACTIVE, UIO_DIR | 0x3F, UIO_END]
+    [
+        CMD_UIO_STREAM,
+        UIO_OUT | UIO_CS0_ACTIVE,
+        UIO_DIR | 0x3F,
+        UIO_END,
+    ]
 }
 
 /// Release all chip selects.
@@ -77,10 +82,22 @@ mod tests {
     #[test]
     fn hdzero_mux_packets_match_decoded_library() {
         let pkt = |x| set_output_packet(0x03, 0x0000_FF00, x);
-        assert_eq!(pkt(0x4300), [0xA1, 0x6A, 0x03, 0x43, 0xFF, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(pkt(0x8300), [0xA1, 0x6A, 0x03, 0x83, 0xFF, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(pkt(0xC800), [0xA1, 0x6A, 0x03, 0xC8, 0xFF, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(pkt(0xC200), [0xA1, 0x6A, 0x03, 0xC2, 0xFF, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            pkt(0x4300),
+            [0xA1, 0x6A, 0x03, 0x43, 0xFF, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            pkt(0x8300),
+            [0xA1, 0x6A, 0x03, 0x83, 0xFF, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            pkt(0xC800),
+            [0xA1, 0x6A, 0x03, 0xC8, 0xFF, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            pkt(0xC200),
+            [0xA1, 0x6A, 0x03, 0xC2, 0xFF, 0, 0, 0, 0, 0, 0]
+        );
     }
 
     #[test]
@@ -99,6 +116,9 @@ mod tests {
 
     #[test]
     fn spi_packet_bit_reverses() {
-        assert_eq!(spi_packet(&[0x9F, 0x00, 0x01]), vec![0xA8, 0xF9, 0x00, 0x80]);
+        assert_eq!(
+            spi_packet(&[0x9F, 0x00, 0x01]),
+            vec![0xA8, 0xF9, 0x00, 0x80]
+        );
     }
 }

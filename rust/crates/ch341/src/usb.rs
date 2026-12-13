@@ -33,7 +33,10 @@ impl UsbTransport {
         // Detaches e.g. WCH's ch34x_pis if it is bound. Not supported on every platform.
         let _ = handle.set_auto_detach_kernel_driver(true);
         handle.claim_interface(INTERFACE).map_err(map_err)?;
-        Ok(Self { handle, timeout: Duration::from_secs(1) })
+        Ok(Self {
+            handle,
+            timeout: Duration::from_secs(1),
+        })
     }
 
     pub fn set_timeout(&mut self, timeout: Duration) {
@@ -43,11 +46,15 @@ impl UsbTransport {
 
 impl Transport for UsbTransport {
     fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
-        self.handle.write_bulk(EP_OUT, data, self.timeout).map_err(map_err)
+        self.handle
+            .write_bulk(EP_OUT, data, self.timeout)
+            .map_err(map_err)
     }
 
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-        self.handle.read_bulk(EP_IN, buf, self.timeout).map_err(map_err)
+        self.handle
+            .read_bulk(EP_IN, buf, self.timeout)
+            .map_err(map_err)
     }
 }
 
