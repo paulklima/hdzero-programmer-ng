@@ -18,9 +18,23 @@ pub const PID: u16 = 0x5512;
 pub enum Error {
     #[error("CH341 not found (USB {vid:04x}:{pid:04x}); is the adapter plugged in?")]
     NotFound { vid: u16, pid: u16 },
-    #[error("permission denied opening the CH341; install the udev rule (see rust/README.md)")]
+    #[cfg_attr(
+        not(windows),
+        error("permission denied opening the CH341; run with sudo or install the udev rule (see README)")
+    )]
+    #[cfg_attr(
+        windows,
+        error("access denied opening the CH341; is it bound to WinUSB (Zadig)? See README, Windows setup")
+    )]
     PermissionDenied,
-    #[error("CH341 is busy (claimed by another driver/program); unload ch34x_pis: `sudo rmmod ch34x_pis`")]
+    #[cfg_attr(
+        not(windows),
+        error("CH341 is busy (claimed by another driver/program); unload ch34x_pis: `sudo rmmod ch34x_pis`")
+    )]
+    #[cfg_attr(
+        windows,
+        error("CH341 is busy or not on WinUSB: close the official HDZero Programmer, and bind the device to WinUSB with Zadig (see README, Windows setup)")
+    )]
     Busy,
     #[error("USB transfer timed out")]
     Timeout,

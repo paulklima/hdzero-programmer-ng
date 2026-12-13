@@ -13,12 +13,13 @@ Windows**:
 
 Background, device protocols and the full plan: [`docs/ANALYSIS.md`](docs/ANALYSIS.md).
 
-**Getting `hdz`:** CI builds binaries for Linux x86_64/aarch64 and Windows x86_64 on every push that
-touches `rust/` (artifacts of the [Rust workflow](.github/workflows/rust.yml)); tags `rs-v…` attach them to a
-GitHub release (none published yet). Linux builds run on Debian 12, so glibc 2.36 is enough (the
-current build needs only 2.34). The `.tar.gz` archives keep the executable bit. macOS: no
-prebuilt binary for now; build it yourself, see "Build on a Mac" in
-[`rust/README.md`](rust/README.md). Usage:
+**Getting `hdz`:** download it from the
+[Releases page](https://github.com/paulklima/hdzero-programmer-ng/releases) (Linux x86_64/aarch64,
+Windows x86_64; tested on hardware so far: Linux x86_64). Every push that touches `rust/` also
+builds them as artifacts of the [Rust workflow](.github/workflows/rust.yml). Linux builds run on
+Debian 12, so glibc 2.36 is enough (the current build needs only 2.34). The `.tar.gz` archives
+keep the executable bit. macOS: no prebuilt binary for now; build it yourself, see "Build on a
+Mac" in [`rust/README.md`](rust/README.md). Usage, Linux and Windows setup:
 [`rust/README.md`](rust/README.md).
 
 > This project is not affiliated with HDZero / Divimath. For the official Windows tool, see

@@ -37,7 +37,7 @@ const DEFAULT_OUT: &str = "hdz-dumps";
 
 /// Unofficial HDZero programmer (Rust). Not affiliated with HDZero / Divimath.
 #[derive(Parser)]
-#[command(name = "hdz", version)]
+#[command(name = "hdz", version = env!("HDZ_LONG_VERSION"))]
 struct Cli {
     /// Print every USB packet (compare with a usbmon capture)
     #[arg(short, long, global = true)]
@@ -365,7 +365,7 @@ fn main() -> ExitCode {
                 let (y, mo, d, h, mi, s) = runlog::utc_now();
                 runlog::write_line(&format!(
                     "hdz {}  started {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC",
-                    env!("CARGO_PKG_VERSION")
+                    env!("HDZ_LONG_VERSION")
                 ));
                 runlog::write_line(&format!(
                     "command: {}",

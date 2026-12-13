@@ -60,19 +60,29 @@ jobs:
           set -euo pipefail
           sha256sum hdz-* > SHA256SUMS
           cat SHA256SUMS
+      # Release notes come from rust/release-notes/<version>.md (written and reviewed with the
+      # release branch); a generic text is used if there is none.
+      - uses: actions/checkout@v7
+        with:
+          path: src
+          sparse-checkout: rust/release-notes
       - name: Create draft release
         working-directory: dist
         run: |
           set -euo pipefail
-          cat > notes.md <<EOF
+          notes="../src/rust/release-notes/${VERSION}.md"
+          if [ ! -f "$notes" ]; then
+            notes=notes.md
+            cat > notes.md <<EOF
           Unofficial \`hdz\` CLI ${VERSION} for HDZero VTX and Monitor (CH341A programmer).
 
-          Downloads: Linux x86_64 / aarch64 (built on Debian 12; runs with glibc 2.36 or newer),
-          Windows x86_64. Each archive contains the binary, LICENSE (GPL-3.0-or-later) and
-          THIRD-PARTY-LICENSES. macOS: no prebuilt binary yet; see "Build on a Mac" in
-          rust/README.md. Verify downloads with \`sha256sum -c SHA256SUMS --ignore-missing\`.
+          Downloads: Linux x86_64 / aarch64 (built on Debian 12; glibc 2.36 or newer) and Windows
+          x86_64. Each archive contains hdz, README.md, LICENSE (GPL-3.0-or-later) and
+          THIRD-PARTY-LICENSES. Check downloads with \`sha256sum -c SHA256SUMS --ignore-missing\`
+          (Linux) or \`Get-FileHash\` (PowerShell).
 
-          See rust/README.md for usage.
+          Usage: https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/rust/README.md
           EOF
-          gh release create "$TAG" --draft --verify-tag --title "hdz ${VERSION}" --notes-file notes.md \
+          fi
+          gh release create "$TAG" --draft --verify-tag --title "hdz ${VERSION}" --notes-file "$notes" \
             hdz-* SHA256SUMS

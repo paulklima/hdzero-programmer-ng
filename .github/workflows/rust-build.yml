@@ -2,7 +2,8 @@
 # Called by rust.yml (CI artifacts) and release.yml (draft GitHub release on rs-v* tags).
 #
 # Each archive (tar.gz on Unix, keeps the exec bit; zip on Windows) contains:
-#   hdz-<version>-<target>/{hdz[.exe], LICENSE, THIRD-PARTY-LICENSES}
+#   hdz-<version>-<target>/{hdz[.exe], LICENSE, THIRD-PARTY-LICENSES, README.md
+#                           [, 99-hdzero-ch341.rules on Linux]}
 # and is uploaded as artifact "hdz-<target>".
 name: Rust build (reusable)
 
@@ -116,6 +117,10 @@ jobs:
           exe=hdz; [ "${{ runner.os }}" = Windows ] && exe=hdz.exe
           cp "rust/target/${{ matrix.target }}/release/$exe" "dist/$name/"
           cp rust/LICENSE "dist/$name/LICENSE"
+          cp rust/README.md "dist/$name/README.md"
+          if [ "${{ runner.os }}" = Linux ]; then
+            cp rust/udev/99-hdzero-ch341.rules "dist/$name/"
+          fi
           py=$(command -v python3 || command -v python)
           # cargo metadata needs a real target triple; both macOS parts have the same crates.
           lic_target="${{ matrix.target }}"

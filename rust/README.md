@@ -1,12 +1,18 @@
 # Rust tool
 
+> Online version of this file: https://github.com/paulklima/hdzero-programmer-ng/blob/develop/rust/README.md
+>
+> Examples run `./hdz` from the folder where the binary is: the extracted release archive, or
+> `rust/target/docker/release/` after `make build`. On Windows use `.\hdz.exe` (no `sudo`).
+
 Native reimplementation of the HDZero Programmer as a single binary, `hdz`. It talks to the CH341A
 directly over USB (pure-Rust `nusb` by default, libusb optional), with **no WCH kernel module or
 vendor library**.
 
 **Status (2026-12-13):** VTX and Monitor work end to end: `probe`, `dump`, `flash-vtx`,
 `flash-monitor`, `monitor` (I2C settings) and `releases` (official firmware download). All of them
-were verified on hardware (a whoop VTX flashed to v1.7.0, a Monitor from v1.0.0 to v1.2.1). Not
+were verified on hardware on Linux x86_64 (a whoop VTX flashed to v1.7.0, a Monitor from v1.0.0 to
+v1.2.1). The Windows and Linux ARM64 builds are built in CI but not yet tested on hardware. Not
 done yet: Event VRX, Radio, GUI, web. The protocol is in
 [`docs/CH341-PROTOCOL.md`](../docs/CH341-PROTOCOL.md).
 
@@ -15,7 +21,7 @@ done yet: Event VRX, Radio, GUI, web. The protocol is in
 | Crate | Purpose |
 |---|---|
 | `crates/ch341` | CH341A protocol (SetOutput mux, SPI with CS, I2C) over a `Transport` trait; backends `usb_nusb` (default) and `usb` (rusb/libusb, vendored) |
-| `crates/hdzero-core` | HDZero logic: mux, flash IDs, `probe`, SPI-flash read/erase/program/verify with protection checks, VTX images and targets, Monitor firmware and I2C settings, zip reader. No I/O besides the `Transport`; builds for wasm32 |
+| `crates/hdzero-core` | HDZero logic: mux, flash IDs, `probe`, SPI-flash read/erase/program/verify with protection checks, VTX images and targets, Monitor firmware and I2C settings, zip reader. No I/O besides the `Transport`; compiles for wasm32 (not usable there yet: it still uses `std` sleeps and clocks) |
 | `crates/hdz-cli` | the `hdz` binary (CLI, run logs, release downloads, file handling) |
 
 Planned: `hdzero-gui` (egui) and a WebUSB `Transport` for the [web flasher](../web/).
@@ -26,10 +32,12 @@ instability in the Python tool, impossible.
 
 ## Get the binary
 
-- **Releases:** `rs-v*` tags produce a (draft) GitHub release with archives for Linux x86_64 and
-  aarch64 and Windows x86_64, plus `SHA256SUMS`. Each archive holds `hdz`, `LICENSE` and
-  `THIRD-PARTY-LICENSES`. None is published yet. No macOS binary for now: GitHub's macOS runners
-  are scarce (see "Build on a Mac" below).
+- **Releases:** download from the
+  [Releases page](https://github.com/paulklima/hdzero-programmer-ng/releases): archives for Linux
+  x86_64 and aarch64 and Windows x86_64, plus `SHA256SUMS`. Each archive holds `hdz`, this
+  `README.md`, `LICENSE`, `THIRD-PARTY-LICENSES` and (Linux) the udev rule. No macOS binary for
+  now: GitHub's macOS runners are scarce (see "Build on a Mac" below). `hdz --version` shows the
+  version and the commit it was built from.
 - **Without a Rust toolchain:** every push that touches `rust/` builds the Linux and Windows
   archives. Download
   `hdz-<target>` from the run's *Artifacts* in the repo's Actions tab ("Rust" workflow).
@@ -76,15 +84,35 @@ instability in the Python tool, impossible.
 A binary you built yourself has no quarantine flag. macOS needs no driver for the CH341. None of
 this has been tested on a real Mac yet; reports are welcome.
 
-## Linux setup (one time)
+## Linux setup
 
+The tested way is `sudo ./hdz …` (files are handed back to your user). To use `hdz` without
+`sudo`, install the udev rule (in the release archive, or `rust/udev/` in the repo); this is not
+tested on hardware yet:
 ```bash
-sudo cp rust/udev/99-hdzero-ch341.rules /etc/udev/rules.d/
+sudo cp 99-hdzero-ch341.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger
-sudo rmmod ch34x_pis 2>/dev/null   # WCH's module from the old setup would claim the device
 ```
-Then re-plug the adapter. Windows needs the WinUSB driver for the CH341 (e.g. via Zadig); macOS
-needs nothing.
+Then re-plug the adapter. If you used WCH's kernel module (the old Linux fork), unload it, as it
+would claim the device: `sudo rmmod ch34x_pis`.
+
+## Windows setup (not yet tested on hardware)
+
+`hdz` needs the **WinUSB** driver for the CH341 (USB ID `1A86:5512`), both for the programmer
+dongle and for the Monitor's built-in CH341:
+1. Plug in the dongle (or switch on the Monitor with its own power supply).
+2. Start [Zadig](https://zadig.akeo.ie/), choose *Options → List All Devices*, and select the
+   device with USB ID `1A86 5512`.
+3. Choose **WinUSB** as the driver and click *Replace Driver* (or *Install Driver*).
+4. Run `.\hdz.exe probe` in a terminal (PowerShell or cmd), no admin rights needed.
+
+This **replaces WCH's driver, so the official HDZero Programmer stops working** with that device
+until you switch back: Device Manager → the device → *Uninstall device* (tick "delete the driver"
+if offered), re-plug, and reinstall WCH's driver if Windows doesn't. An "access denied" or "busy"
+error from `hdz` usually means the device is still on WCH's driver, or the official tool is open.
+Please report your results: Windows is built and starts in CI, but no device test has been done.
+
+macOS needs no driver.
 
 ## Probe (read-only, safe)
 
@@ -167,8 +195,8 @@ measurable difference).
 ## Official firmware (download)
 
 ```sh
-./rust/target/docker/release/hdz releases vtx        # newest 10 releases, with targets
-./rust/target/docker/release/hdz releases monitor
+./hdz releases vtx        # newest 10 releases, with targets
+./hdz releases monitor
 ```
 
 Both flash commands accept `--version <tag>` or `--version latest` instead of a file; `latest` is
@@ -182,9 +210,9 @@ byte on the VTX. Without a GitHub login the API allows 60 requests per hour.
 ## Flash VTX firmware
 
 ```sh
-sudo ./rust/target/docker/release/hdz flash-vtx --version latest                         # dry run
-sudo ./rust/target/docker/release/hdz flash-vtx --version latest --write                 # flash
-sudo ./rust/target/docker/release/hdz flash-vtx hdzero_whoop.zip --target whoop --write  # local file
+sudo ./hdz flash-vtx --version latest                         # dry run
+sudo ./hdz flash-vtx --version latest --write                 # flash
+sudo ./hdz flash-vtx hdzero_whoop.zip --target whoop --write  # local file
 ```
 
 - **Input:** a release zip from [hd-zero/hdzero-vtx](https://github.com/hd-zero/hdzero-vtx/releases)
@@ -220,9 +248,9 @@ sudo ./rust/target/docker/release/hdz flash-vtx hdzero_whoop.zip --target whoop 
 ## Flash Monitor firmware
 
 ```sh
-sudo ./rust/target/docker/release/hdz flash-monitor --version latest           # dry run
-sudo ./rust/target/docker/release/hdz flash-monitor --version latest --write   # flash
-sudo ./rust/target/docker/release/hdz flash-monitor HDZero_Monitor.bin --write # local file
+sudo ./hdz flash-monitor --version latest           # dry run
+sudo ./hdz flash-monitor --version latest --write   # flash
+sudo ./hdz flash-monitor HDZero_Monitor.bin --write # local file
 ```
 
 The Monitor needs its own power supply. The file holds three images (DM5680 → chip 0, FPGA →
@@ -248,7 +276,7 @@ and get reset by an update, exactly as with upstream; the Monitor recreates them
 The Monitor must be powered by its own supply. Without options, `hdz monitor` only reads:
 
 ```sh
-sudo ./rust/target/docker/release/hdz monitor
+sudo ./hdz monitor
 ```
 
 It prints the FPGA version and the seven settings (brightness, contrast, saturation, backlight,
@@ -258,9 +286,9 @@ plus your changes): once the heartbeat runs, the Monitor uses every write regist
 ones would be 0. Then it polls the read registers until they match (the Monitor takes about 2.6 s; timeout 6 s):
 
 ```sh
-sudo ./rust/target/docker/release/hdz monitor --backlight 50 --osd off   # others unchanged
-sudo ./rust/target/docker/release/hdz monitor --defaults          # upstream's "Reset" button
-sudo ./rust/target/docker/release/hdz monitor --brightness 120 --hold 10
+sudo ./hdz monitor --backlight 50 --osd off   # others unchanged
+sudo ./hdz monitor --defaults          # upstream's "Reset" button
+sudo ./hdz monitor --brightness 120 --hold 10
 ```
 
 Ranges as in upstream: brightness/contrast/saturation 0..254, backlight 1..100, `--cells auto`

@@ -27,8 +27,11 @@ else
 DOCKER_USER := --user $(shell id -u):$(shell id -g)
 endif
 
+# Commit shown by `hdz --version` and in run logs (hdz-cli/build.rs).
+GIT_SHA := $(shell git describe --always --dirty --abbrev=7 --exclude '*' 2>/dev/null)
 # Separate target dir and cargo cache, so container builds never clash with a native `cargo` run.
 CONTAINER_ENV := \
+	-e HDZ_GIT_SHA=$(GIT_SHA) \
 	-e CARGO_HOME=/work/$(RUST_DIR)/.cache/cargo \
 	-e CARGO_TARGET_DIR=/work/$(RUST_DIR)/target/docker \
 	-e CARGO_TERM_COLOR=always \
