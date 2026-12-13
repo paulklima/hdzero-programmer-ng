@@ -368,6 +368,7 @@ dependencies = [
  "clap",
  "crc32fast",
  "hdzero-core",
+ "libc",
  "rustls",
  "serde",
  "serde_json",

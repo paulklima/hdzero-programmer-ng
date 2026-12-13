@@ -54,10 +54,49 @@ license it. New code in `rust/` and `web/` is **GPL-3.0-or-later** (decided 2026
 ## Building the Rust tool
 
 Use the top-level `Makefile`; it builds in a Docker container (`rust/Dockerfile`) at **nice 10**
-so the user's machine stays responsive. `make check` (fmt + clippy + tests) before committing;
-`make build` produces `rust/target/docker/release/hdz`. Any other heavy command (native `cargo`,
-`docker build`, ...) should also run under `nice -n 10`. The user tests on hardware with CI
-artifacts or this binary, using `sudo`; there is no udev rule on the host yet.
+so the user's machine stays responsive. `make check` (fmt check + clippy `-D warnings` + tests,
+all `--locked`; identical to CI) before committing; `make build` produces
+`rust/target/docker/release/hdz`. Any other heavy command (native `cargo`, `docker build`, ...)
+should also run under `nice -n 10`. The user tests on hardware with CI artifacts or this binary,
+using `sudo`; there is no udev rule on the host yet. Optional: `git config core.hooksPath
+.githooks` runs `make check` before every commit (the user enables this, not the agent).
+
+## Definition of done (Rust/web changes)
+
+These rules come from review round 1 (`docs/reviews/2026-12-13-*`), where each one was broken.
+
+1. **Safety decisions are pure functions with table tests.** This covers anything that decides
+   whether to write, what to write, or what to accept. The table needs rows for the unknown and
+   unexpected cases, not only the known ones. *(An unknown VTX ID skipped the target check.)*
+2. **One flag means one override.** Never one `--force` for several unrelated risks.
+3. **Hardware state is released on every exit path.** Use guard types (`Session` releases the
+   mux), not explicit calls before each `return`/`?`.
+4. **Parsers of files, the network and USB replies treat input as hostile.** Use checked
+   arithmetic, size caps before allocating, and a test with corrupt or oversized input.
+5. **Files are written through `hdz-cli/src/safefs.rs` only.** Never `fs::write` or
+   `File::create`, because `hdz` runs as root.
+6. **Docs in the same commit.** For every changed flag, default, number or status, `grep -rn` the
+   READMEs, `docs/` and this file and update them. Numbers come from the code or a measurement,
+   never from memory.
+7. **CI parity.** `make check` passes, and new targets or features are added to the CI matrix.
+
+## Before a hardware write test
+
+- Write a list of deviations from upstream's behaviour (what we do differently, and why) in the
+  commit message or PR text.
+- Run a clean-context review subagent (`.claude/agents/code-reviewer.md`) on the write path and
+  fix its findings first.
+- Write down the dry-run command the user runs first, how to restore if it goes wrong, and what
+  output to expect.
+
+## Reviews and retros
+
+Use the agent definitions in `.claude/agents/`:
+- `code-reviewer`, `goal-reviewer`: after each milestone, before the user pushes.
+- `retro`: after each review round.
+
+Save each review **verbatim** in `docs/reviews/YYYY-MM-DD-<kind>.md` and each retro in
+`docs/retros/`. Every retro compares its metrics with the previous one.
 
 ## Running the Python tool (upstream state)
 

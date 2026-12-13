@@ -1,0 +1,6 @@
+#!/bin/sh
+# Runs the same checks as CI before each commit that touches rust/.
+# Enable with:  git config core.hooksPath .githooks      Skip once: git commit --no-verify
+if git diff --cached --name-only | grep -q '^rust/'; then
+    exec make check
+fi

@@ -9,6 +9,8 @@ pub const CMD_READ: u8 = 0x03;
 pub const CMD_WRITE_ENABLE: u8 = 0x06;
 pub const CMD_WRITE_DISABLE: u8 = 0x04;
 pub const CMD_READ_STATUS: u8 = 0x05;
+pub const CMD_READ_STATUS2: u8 = 0x35;
+pub const CMD_READ_STATUS3: u8 = 0x15;
 pub const CMD_PAGE_PROGRAM: u8 = 0x02;
 pub const CMD_SECTOR_ERASE: u8 = 0x20;
 pub const CMD_BLOCK_ERASE_64K: u8 = 0xD8;
@@ -22,6 +24,14 @@ pub const STATUS_BUSY: u8 = 0x01;
 pub const STATUS_WEL: u8 = 0x02;
 /// Block-protect bits BP0..BP2 (and TB/SEC on Winbond: 0x7C covers all protection bits).
 pub const STATUS_PROTECT: u8 = 0x7C;
+/// Status register 2: CMP inverts the BP area; CMP=1 with BP=0 protects the whole chip
+/// (W25Q80/W25Q128/P25Q80).
+pub const STATUS2_CMP: u8 = 0x40;
+/// Status register 3 (W25Q128): WPS=1 switches to individual block locks, which are all set
+/// after power-up.
+pub const STATUS3_WPS: u8 = 0x04;
+/// JEDEC ID of the W25Q128 (Monitor chips 1 and 2), the only part here with WPS.
+const W25Q128: u32 = 0xEF4018;
 
 /// Generous upper bounds; datasheet maxima (W25Q80, P25Q80, ZB25VQ80) are 3 ms per page,
 /// 400 ms per 4 KB sector and 2 s per 64 KB block.
@@ -37,9 +47,13 @@ pub enum FlashError {
     Timeout(Duration, &'static str),
     #[error("write enable did not take (status register 0x{0:02X})")]
     WriteEnable(u8),
-    #[error("flash is write-protected (status register 0x{0:02X}); not clearing protection")]
-    Protected(u8),
-    #[error("verify failed at 0x{addr:06X}: wrote 0x{expected:02X}, read 0x{got:02X} ({count} byte(s) differ)")]
+    #[error("flash is write-protected ({0}); not clearing protection")]
+    Protected(String),
+    #[error("image needs {need} bytes but the flash holds only {capacity}")]
+    TooLarge { need: usize, capacity: usize },
+    #[error("unknown flash chip 0x{0:06X} (capacity unknown); not writing")]
+    UnknownChip(u32),
+    #[error("verify failed at 0x{addr:06X}: wrote 0x{expected:02X}, read 0x{got:02X} ({count} byte(s) differ). If the flash did not change at all, it may be write-protected.")]
     Verify {
         addr: usize,
         expected: u8,
@@ -123,16 +137,52 @@ pub fn write_enable<T: Transport>(dev: &mut Ch341<T>) -> Result<(), FlashError> 
     Ok(())
 }
 
-/// Refuse to write if any block-protect bit is set (the erase would silently do nothing).
-pub fn check_unprotected<T: Transport>(dev: &mut Ch341<T>) -> Result<u8, FlashError> {
-    let st = read_status(dev)?;
-    if st & STATUS_PROTECT != 0 {
-        return Err(FlashError::Protected(st));
+fn read_reg<T: Transport>(dev: &mut Ch341<T>, cmd: u8) -> Result<u8, Error> {
+    let mut b = [cmd, 0];
+    dev.spi_transfer(&mut b)?;
+    Ok(b[1])
+}
+
+/// Refuse to write if the chip is write-protected, since erase/program would then be silently
+/// ignored. Checks the BP bits (SR1), CMP (SR2) and, on the W25Q128, WPS (SR3).
+/// An SR2/SR3 read of `0xFF` is treated as "register not implemented" and ignored; the verify
+/// after writing still catches protection we can't see.
+pub fn check_unprotected<T: Transport>(dev: &mut Ch341<T>, jedec: u32) -> Result<(), FlashError> {
+    let sr1 = read_status(dev)?;
+    if sr1 & STATUS_PROTECT != 0 {
+        return Err(FlashError::Protected(format!(
+            "block-protect bits set, status register 1 = 0x{sr1:02X}"
+        )));
     }
-    Ok(st)
+    let sr2 = read_reg(dev, CMD_READ_STATUS2)?;
+    if sr2 != 0xFF && sr2 & STATUS2_CMP != 0 {
+        return Err(FlashError::Protected(format!(
+            "CMP bit set, status register 2 = 0x{sr2:02X}"
+        )));
+    }
+    if jedec == W25Q128 {
+        let sr3 = read_reg(dev, CMD_READ_STATUS3)?;
+        if sr3 != 0xFF && sr3 & STATUS3_WPS != 0 {
+            return Err(FlashError::Protected(format!(
+                "individual block locks enabled (WPS), status register 3 = 0x{sr3:02X}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Capacity of a known flash chip, as an error for writers.
+pub fn write_capacity(jedec: u32) -> Result<usize, FlashError> {
+    capacity_from_jedec(jedec).ok_or(FlashError::UnknownChip(jedec))
 }
 
 fn addr_cmd(cmd: u8, addr: u32) -> [u8; 4] {
+    // Smaller chips ignore the high address bits, so an out-of-range address would silently
+    // wrap to the start of the chip. Callers check capacity; this is the last line of defence.
+    assert!(
+        (addr as usize) < MAX_3BYTE_ADDR,
+        "flash address 0x{addr:X} beyond 3-byte addressing"
+    );
     let a = addr.to_be_bytes();
     [cmd, a[1], a[2], a[3]]
 }
@@ -234,10 +284,17 @@ pub fn changed_blocks(current: &[u8], wanted: &[u8]) -> Vec<usize> {
 /// `progress(bytes_done, bytes_total)` counts erase+program+verify per block as one unit.
 pub fn rewrite_blocks<T: Transport>(
     dev: &mut Ch341<T>,
+    capacity: usize,
     wanted: &[u8],
     blocks: &[usize],
     mut progress: impl FnMut(usize, usize),
 ) -> Result<(), FlashError> {
+    if wanted.len() > capacity {
+        return Err(FlashError::TooLarge {
+            need: wanted.len(),
+            capacity,
+        });
+    }
     let total = blocks.len() * BLOCK_SIZE;
     for (n, &b) in blocks.iter().enumerate() {
         let start = b * BLOCK_SIZE;
@@ -272,6 +329,11 @@ pub(crate) mod sim {
         /// Make page programs silently fail (to test verification).
         pub broken_program: bool,
         pub log: Vec<String>,
+        /// Status registers 2 and 3 (`0xFF` = not implemented).
+        pub sr2: u8,
+        pub sr3: u8,
+        /// Last mux value written with `A1 6A` (data byte, e.g. 0x43 chip 0, 0xC2 released).
+        pub mux: Option<u8>,
         txn: Option<Vec<u8>>,
         pending: VecDeque<u8>,
         busy_left: u32,
@@ -286,6 +348,9 @@ pub(crate) mod sim {
                 busy_polls: 2,
                 broken_program: false,
                 log: Vec::new(),
+                sr2: 0x00,
+                sr3: 0x00,
+                mux: None,
                 txn: None,
                 pending: VecDeque::new(),
                 busy_left: 0,
@@ -305,6 +370,8 @@ pub(crate) mod sim {
                     };
                     self.status | busy
                 }
+                CMD_READ_STATUS2 if i >= 1 => self.sr2,
+                CMD_READ_STATUS3 if i >= 1 => self.sr3,
                 CMD_READ if i >= 4 => {
                     let a = u32::from_be_bytes([0, txn[1], txn[2], txn[3]]) as usize;
                     self.mem[(a + i - 4) % self.mem.len()]
@@ -314,8 +381,20 @@ pub(crate) mod sim {
         }
 
         fn execute(&mut self, txn: Vec<u8>) {
-            let addr = || u32::from_be_bytes([0, txn[1], txn[2], txn[3]]) as usize;
+            let len = self.mem.len();
+            // Real chips decode only the address bits they have, so addresses wrap.
+            let addr = || u32::from_be_bytes([0, txn[1], txn[2], txn[3]]) as usize % len;
             let wel = self.status & STATUS_WEL != 0;
+            // While busy, real chips ignore everything except status reads.
+            let is_status = matches!(
+                txn[0],
+                CMD_READ_STATUS | CMD_READ_STATUS2 | CMD_READ_STATUS3
+            );
+            if self.busy_left > 0 && !is_status {
+                self.log
+                    .push(format!("{:02X} while busy (ignored)", txn[0]));
+                return;
+            }
             match txn[0] {
                 CMD_WRITE_ENABLE => self.status |= STATUS_WEL,
                 CMD_WRITE_DISABLE => self.status &= !STATUS_WEL,
@@ -357,6 +436,10 @@ pub(crate) mod sim {
     impl Transport for SimFlash {
         fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
             match data.first() {
+                Some(0xA1) if data.get(1) == Some(&0x6A) && data.len() >= 4 => {
+                    self.mux = Some(data[3]);
+                    self.log.push(format!("mux {:02X}", data[3]));
+                }
                 Some(0xAB) if data.get(1) == Some(&0xB6) => self.txn = Some(Vec::new()),
                 Some(0xAB) if data.get(1) == Some(&0xB7) => {
                     if let Some(t) = self.txn.take() {
@@ -387,6 +470,36 @@ pub(crate) mod sim {
                 *b = self.pending.pop_front().unwrap();
             }
             Ok(n)
+        }
+
+        fn resync(&mut self) {
+            self.pending.clear();
+        }
+    }
+
+    /// Wraps a transport and makes every `write_read` after the first `ok_calls` fail with a
+    /// timeout (plain writes still go through), to test cleanup after USB errors.
+    pub struct FailAfter<T> {
+        pub inner: T,
+        pub ok_calls: usize,
+    }
+
+    impl<T: Transport> Transport for FailAfter<T> {
+        fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
+            self.inner.write(data)
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+            self.inner.read(buf)
+        }
+        fn write_read(&mut self, out: &[u8], inbuf: &mut [u8]) -> Result<(), Error> {
+            if self.ok_calls == 0 {
+                return Err(Error::Timeout);
+            }
+            self.ok_calls -= 1;
+            self.inner.write_read(out, inbuf)
+        }
+        fn resync(&mut self) {
+            self.inner.resync()
         }
     }
 }
@@ -426,7 +539,7 @@ mod tests {
         assert_eq!(blocks, vec![1, 3]);
         let mut dev = Ch341::new(sim);
         let mut last = 0;
-        rewrite_blocks(&mut dev, &wanted, &blocks, |d, t| {
+        rewrite_blocks(&mut dev, 4 * BLOCK_SIZE, &wanted, &blocks, |d, t| {
             assert!(d >= last && d <= t);
             last = d;
         })
@@ -482,9 +595,54 @@ mod tests {
         sim.status = 0x1C;
         let mut dev = Ch341::new(sim);
         assert!(matches!(
-            check_unprotected(&mut dev),
-            Err(FlashError::Protected(0x1C))
+            check_unprotected(&mut dev, 0xEF4014),
+            Err(FlashError::Protected(_))
         ));
+    }
+
+    #[test]
+    fn protection_decisions() {
+        // (sr1, sr2, sr3, jedec, protected?)
+        let cases = [
+            (0x00, 0x00, 0x00, 0xEF4014, false),
+            (0x00, 0x02, 0x00, 0xEF4018, false), // QE set: not protection
+            (0x04, 0x00, 0x00, 0xEF4014, true),  // BP0
+            (0x00, 0x40, 0x00, 0xEF4014, true),  // CMP
+            (0x00, 0xFF, 0xFF, 0xEF4018, false), // registers not implemented
+            (0x00, 0x00, 0x04, 0xEF4018, true),  // WPS on W25Q128
+            (0x00, 0x00, 0x04, 0xEF4014, false), // SR3 not checked on W25Q80
+            (0xFF, 0xFF, 0xFF, 0xEF4014, true),  // floating MISO: BP bits set, refused
+            (0x00, 0xFF, 0x04, 0xEF4018, true),  // SR2 unimplemented does not exempt WPS
+            (0x00, 0x40, 0xFF, 0xEF4018, true),  // CMP alone, SR3 unimplemented
+        ];
+        for (sr1, sr2, sr3, jedec, protected) in cases {
+            let mut sim = SimFlash::new(1 << 20, jedec);
+            sim.status = sr1;
+            sim.sr2 = sr2;
+            sim.sr3 = sr3;
+            let mut dev = Ch341::new(sim);
+            let r = check_unprotected(&mut dev, jedec);
+            assert_eq!(
+                r.is_err(),
+                protected,
+                "case {sr1:02X} {sr2:02X} {sr3:02X} {jedec:06X}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrite_refuses_image_larger_than_chip() {
+        let mut dev = Ch341::new(SimFlash::new(1 << 20, 0xEF4014));
+        let wanted = vec![0u8; 2 * BLOCK_SIZE];
+        let err = rewrite_blocks(&mut dev, BLOCK_SIZE, &wanted, &[1], |_, _| {}).unwrap_err();
+        assert!(matches!(err, FlashError::TooLarge { .. }));
+        assert!(dev.into_inner().log.is_empty(), "nothing may be erased");
+    }
+
+    #[test]
+    #[should_panic(expected = "beyond 3-byte addressing")]
+    fn addresses_beyond_16_mib_panic_instead_of_wrapping() {
+        addr_cmd(CMD_PAGE_PROGRAM, 1 << 24);
     }
 
     #[test]
