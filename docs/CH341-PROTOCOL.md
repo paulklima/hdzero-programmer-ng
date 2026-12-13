@@ -223,7 +223,7 @@ the run log in `hdz-dumps/logs/` (local, not in git) it comes from. Estimates ar
 | Monitor read of all update regions (64 KiB + 896 KiB + 7.0 MiB) | 68 s | `2026-12-13T19-10-04Z-flash-monitor.log` |
 | Monitor write + verify rate | 40 KiB/s | `2026-12-13T16-53-36Z-flash-monitor.log` (chip 1: 896 KiB in 22.1 s) |
 | Monitor update v1.0.0 → v1.2.1 (17 blocks) | 26.7 s write + verify | same log (1.4 + 22.1 + 3.2 s) |
-| Monitor `--rewrite` (all ~127 blocks) | about 3.4 min | **estimate**: 127 × 64 KiB at 40 KiB/s |
+| Monitor `--rewrite` (all 127 blocks, 7.9 MiB) | 200.5 s write + verify (41 KiB/s); whole run 337 s incl. 68 s read and 68 s re-read | `2026-12-13T19-34-26Z-flash-monitor.log` |
 | Monitor settings readback after a write | 2.6 s | `2026-12-13T13-29-26Z-monitor.log` |
 | Ctrl-C to stop, outside a write | 0.08–0.23 s measured; at most about 0.5 s (one 64 KiB read chunk) | `2026-12-13T19-08-05Z-dump.log`, `2026-12-13T19-08-37Z-flash-vtx.log` |
 | Monitor write + verify per chip | logged as `time: chip N write+verify` (since 2026-12-13 evening; older logs: per-chip timing entries) | flash-monitor logs |
