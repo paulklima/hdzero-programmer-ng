@@ -2,9 +2,17 @@ name: Rust
 
 on:
   push:
-    paths: ["rust/**", ".github/workflows/rust.yml"]
+    paths:
+      - "rust/**"
+      - "scripts/third-party-licenses.py"
+      - ".github/workflows/rust.yml"
+      - ".github/workflows/rust-build.yml"
   pull_request:
-    paths: ["rust/**", ".github/workflows/rust.yml"]
+    paths:
+      - "rust/**"
+      - "scripts/third-party-licenses.py"
+      - ".github/workflows/rust.yml"
+      - ".github/workflows/rust-build.yml"
   workflow_dispatch:
 
 permissions:
@@ -18,35 +26,49 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            bin: hdz
-          - os: windows-latest
-            bin: hdz.exe
-          - os: macos-latest
-            bin: hdz
-    runs-on: ${{ matrix.os }}
+  # Same as `make check`.
+  check:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-
       - name: Toolchain
-        run: rustup show active-toolchain || rustup default stable
-
-      - name: Test
-        run: cargo test --workspace
-
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: Format
+        run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
 
-      - name: Build release binary
-        run: cargo build --release -p hdz-cli
+  # Minimum supported Rust version, from rust-version in rust/Cargo.toml.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchain
+        run: |
+          rustup toolchain install 1.85 --profile minimal
+          rustup default 1.85
+      - name: Check
+        run: cargo check --workspace --locked
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hdz-${{ matrix.os }}
-          path: rust/target/release/${{ matrix.bin }}
-          if-no-files-found: error
+  # Builds without the native USB backends, as the web flasher will need.
+  portability:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+      - name: ch341 without default features (no rusb / nusb)
+        run: cargo check -p ch341 --no-default-features --locked
+      # Compile check only: hdzero-core still uses std::time::Instant and std::thread::sleep,
+      # which compile for wasm32-unknown-unknown but panic at runtime there.
+      - name: hdzero-core for wasm32-unknown-unknown
+        run: cargo check -p hdzero-core --target wasm32-unknown-unknown --locked
+
+  build:
+    uses: ./.github/workflows/rust-build.yml

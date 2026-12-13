@@ -1,0 +1,75 @@
+# Rust tool release: on a tag rs-vX.Y.Z, build all binaries (same reusable workflow as CI) and
+# create a DRAFT GitHub release with the archives and SHA256SUMS. Publish it manually after review.
+name: Release (Rust)
+
+on:
+  push:
+    tags: ["rs-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tag must match rust/Cargo.toml
+        id: v
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#rs-}"
+          cargo_version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' rust/Cargo.toml)
+          if [ "$version" != "v$cargo_version" ]; then
+            echo "::error::tag $TAG does not match workspace version $cargo_version in rust/Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    uses: ./.github/workflows/rust-build.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  draft-release:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hdz-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum hdz-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create draft release
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          Unofficial \`hdz\` CLI ${VERSION} for HDZero VTX and Monitor (CH341A programmer).
+
+          Downloads: Linux x86_64 / aarch64 (built on Debian 12; runs with glibc 2.36 or newer),
+          Windows x86_64, macOS arm64 / x86_64. Each archive contains the binary, LICENSE (GPL-3.0-or-later) and
+          THIRD-PARTY-LICENSES. Verify downloads with \`sha256sum -c SHA256SUMS --ignore-missing\`.
+
+          See rust/README.md for usage.
+          EOF
+          gh release create "$TAG" --draft --verify-tag --title "hdz ${VERSION}" --notes-file notes.md \
+            hdz-* SHA256SUMS
