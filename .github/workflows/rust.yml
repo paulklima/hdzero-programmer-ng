@@ -18,6 +18,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch cancels the older run (frees the scarce macOS runner).
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: true
+
 defaults:
   run:
     working-directory: rust

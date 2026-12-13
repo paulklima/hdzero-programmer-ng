@@ -27,7 +27,7 @@ instability in the Python tool, impossible.
 ## Get the binary
 
 - **Releases:** `rs-v*` tags produce a (draft) GitHub release with archives for Linux x86_64 and
-  aarch64, Windows x86_64 and macOS arm64/x86_64, plus `SHA256SUMS`. Each archive holds `hdz`,
+  aarch64, Windows x86_64 and macOS (one universal binary for Apple Silicon and Intel), plus `SHA256SUMS`. Each archive holds `hdz`,
   `LICENSE` and `THIRD-PARTY-LICENSES`. None is published yet.
 - **Without a Rust toolchain:** every push builds the same archives. Download `hdz-<target>`
   from the run's *Artifacts* in the repo's Actions tab ("Rust" workflow). GitHub wraps artifacts

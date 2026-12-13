@@ -14,7 +14,7 @@ Windows**:
 Background, device protocols and the full plan: [`docs/ANALYSIS.md`](docs/ANALYSIS.md).
 
 **Getting `hdz`:** CI builds binaries for Linux x86_64/aarch64, Windows x86_64 and macOS
-arm64/x86_64 (artifacts of the [Rust workflow](.github/workflows/rust.yml)); tags `rs-v…` attach
+(universal: Apple Silicon + Intel; artifacts of the [Rust workflow](.github/workflows/rust.yml)); tags `rs-v…` attach
 them to a GitHub release (none published yet). Linux builds run on Debian 12, so glibc 2.36 is
 enough (the current build needs only 2.34). The `.tar.gz` archives keep the executable bit; on
 macOS a downloaded binary may need `xattr -d com.apple.quarantine hdz`. Usage:

@@ -66,7 +66,7 @@ jobs:
           Unofficial \`hdz\` CLI ${VERSION} for HDZero VTX and Monitor (CH341A programmer).
 
           Downloads: Linux x86_64 / aarch64 (built on Debian 12; runs with glibc 2.36 or newer),
-          Windows x86_64, macOS arm64 / x86_64. Each archive contains the binary, LICENSE (GPL-3.0-or-later) and
+          Windows x86_64, macOS universal (arm64 + x86_64). Each archive contains the binary, LICENSE (GPL-3.0-or-later) and
           THIRD-PARTY-LICENSES. Verify downloads with \`sha256sum -c SHA256SUMS --ignore-missing\`.
 
           See rust/README.md for usage.
