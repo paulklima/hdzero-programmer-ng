@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # Upstream merges land in develop (git-flow), so compare against develop, not the default branch.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: develop
           fetch-depth: 0

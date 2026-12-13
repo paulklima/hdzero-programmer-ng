@@ -264,7 +264,7 @@ hardware.
 
 That is about 3–4 weeks to feature parity. Phases 1–3 cover what the Linux fork does today.
 The CLI is single-threaded so far, so the device actor above is not built yet.
-Release builds (Linux x86_64/aarch64, Windows, macOS universal) run in CI; draft releases on
+Release builds (Linux x86_64/aarch64, Windows; macOS only by hand) run in CI; draft releases on
 `rs-v*` tags.
 
 ### Safety rules
@@ -285,7 +285,7 @@ Release builds (Linux x86_64/aarch64, Windows, macOS universal) run in CI; draft
 /web/        web flasher (WebUSB / Web Serial), uses the Rust core via WASM
 /docs/       this analysis, protocol notes, reviews, retros
 .github/workflows/  upstream watch (incl. VTX target drift), Rust CI, Rust release builds
-             (linux x86_64/aarch64, windows, macos universal); later: GitHub Pages
+             (linux x86_64/aarch64, windows; macos by hand); later: GitHub Pages
 ```
 
 Release tags use prefixes so the tools can be released independently: `rs-v…` (`py-v…` was

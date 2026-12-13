@@ -1,3 +1,4 @@
+mod interrupt;
 mod releases;
 mod runlog;
 mod safefs;
@@ -350,6 +351,7 @@ fn fmt_duration(secs: f64, bytes: Option<usize>) -> String {
 
 fn main() -> ExitCode {
     runlog::start();
+    interrupt::install();
     let cli = Cli::parse();
 
     if !cli.no_log {
@@ -462,6 +464,10 @@ fn main() -> ExitCode {
     timings.summary();
     match result {
         Ok(code) => code,
+        Err(e) if interrupt::is_interrupt(&e) => {
+            errln!("stopped: {e:#}");
+            ExitCode::from(interrupt::EXIT_INTERRUPTED)
+        }
         Err(e) => {
             errln!("error: {e:#}");
             ExitCode::FAILURE
@@ -519,6 +525,7 @@ fn connect(
                         first = false;
                     }
                     std::thread::sleep(POLL_INTERVAL);
+                    interrupt::check()?;
                 }
                 Err(e) => return Err(e),
             }
@@ -573,6 +580,7 @@ fn detect(
             dev.set_trace(false);
         }
         std::thread::sleep(POLL_INTERVAL);
+        interrupt::check()?;
     };
     if attempts > 1 {
         out!("attempts: {attempts}");
@@ -707,6 +715,7 @@ fn monitor_cmd(
     let mut after = before;
     let matched = timings.time("read back", None, || {
         while t.elapsed() < READBACK_TIMEOUT {
+            interrupt::check()?;
             mon.hold(monitor::HEARTBEAT_PERIOD)?;
             after = mon.read_settings()?;
             if after == target {
@@ -737,7 +746,14 @@ fn monitor_cmd(
 
     if !hold.is_zero() {
         out!("holding the USB heartbeat for {}s ...", hold.as_secs());
-        timings.time("hold", None, || Ok(mon.hold(hold)?))?;
+        timings.time("hold", None, || {
+            let start = Instant::now();
+            while start.elapsed() < hold {
+                interrupt::check()?;
+                mon.hold(monitor::HEARTBEAT_PERIOD.min(hold - start.elapsed()))?;
+            }
+            Ok(())
+        })?;
         let end = mon.read_settings()?;
         if end != after {
             out!("settings after hold:");
@@ -1245,6 +1261,8 @@ fn flash_vtx_cmd(
         crc32fast::hash(&backup)
     );
 
+    // From here on, Ctrl-C lets the write finish (see interrupt.rs).
+    let _writing = interrupt::begin_write()?;
     out!("writing; do not unplug the VTX ...");
     let mut printer = PhasePrinter::default();
     let result = timings.time("write + verify", Some(vtx::REGION_LEN), || {
@@ -1475,6 +1493,9 @@ fn flash_monitor_cmd(
         .with_context(|| format!("writing {}", backup_path.display()))?;
     out!("backup: {}", backup_path.display());
 
+    // From here on, Ctrl-C lets the write of all chips finish (see interrupt.rs): stopping
+    // between chips would leave mixed firmware versions.
+    let _writing = interrupt::begin_write()?;
     out!("writing; do not unplug or power off the Monitor ...");
     for (i, p) in plans.iter().enumerate() {
         if p.blocks.is_empty() {
@@ -1551,25 +1572,39 @@ impl PhasePrinter {
     }
 }
 
+/// Chunk size of `read_with_progress`: how often Ctrl-C is checked (about 0.5 s at 120 KiB/s).
+const READ_CHUNK: usize = 64 * 1024;
+
 fn read_with_progress(dev: &mut Dev, label: &str, len: usize) -> anyhow::Result<Vec<u8>> {
     let mut data = vec![0u8; len];
     let start = Instant::now();
     let mut last: Option<Instant> = None;
-    flash::read(dev, 0, &mut data, |done| {
-        if done == len || last.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
-            last = Some(Instant::now());
-            let secs = start.elapsed().as_secs_f64().max(1e-3);
-            eprint!(
-                "\r{label}: {:5.1}%  {} / {}  {:.0} KiB/s   ",
-                done as f64 * 100.0 / len as f64,
-                human(done),
-                human(len),
-                done as f64 / 1024.0 / secs
-            );
-            let _ = std::io::stderr().flush();
+    let mut offset = 0;
+    while offset < len {
+        let n = READ_CHUNK.min(len - offset);
+        let base = offset;
+        flash::read(dev, base as u32, &mut data[base..base + n], |chunk_done| {
+            let done = base + chunk_done;
+            if done == len || last.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+                last = Some(Instant::now());
+                let secs = start.elapsed().as_secs_f64().max(1e-3);
+                eprint!(
+                    "\r{label}: {:5.1}%  {} / {}  {:.0} KiB/s   ",
+                    done as f64 * 100.0 / len as f64,
+                    human(done),
+                    human(len),
+                    done as f64 / 1024.0 / secs
+                );
+                let _ = std::io::stderr().flush();
+            }
+        })
+        .with_context(|| format!("{label}: reading flash"))?;
+        offset += n;
+        if let Err(e) = interrupt::check() {
+            eprintln!();
+            return Err(e).with_context(|| format!("{label}: stopped at {}", human(offset)));
         }
-    })
-    .with_context(|| format!("{label}: reading flash"))?;
+    }
     eprintln!();
     Ok(data)
 }

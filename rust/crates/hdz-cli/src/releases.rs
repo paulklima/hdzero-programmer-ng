@@ -100,20 +100,34 @@ fn http_context(e: ureq::Error, what: &str) -> anyhow::Error {
     }
 }
 
+/// Releases per API page (GitHub's maximum) and the most pages we fetch.
+const PER_PAGE: usize = 100;
+const MAX_PAGES: usize = 10;
+
 /// All releases of `repo`, newest first (as GitHub returns them).
 pub fn list(repo: &str) -> anyhow::Result<Vec<Release>> {
-    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
-    let mut resp = agent()
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| http_context(e, &format!("listing releases of {repo}")))?;
-    let mut releases: Vec<Release> = resp
-        .body_mut()
-        .with_config()
-        .limit(16 << 20)
-        .read_json()
-        .with_context(|| format!("parsing the release list of {repo}"))?;
+    let agent = agent();
+    let mut releases: Vec<Release> = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let url =
+            format!("https://api.github.com/repos/{repo}/releases?per_page={PER_PAGE}&page={page}");
+        let mut resp = agent
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| http_context(e, &format!("listing releases of {repo}")))?;
+        let batch: Vec<Release> = resp
+            .body_mut()
+            .with_config()
+            .limit(16 << 20)
+            .read_json()
+            .with_context(|| format!("parsing the release list of {repo}"))?;
+        let last = batch.len() < PER_PAGE;
+        releases.extend(batch);
+        if last {
+            break;
+        }
+    }
     releases.retain(|r| !r.draft);
     Ok(releases)
 }
@@ -192,9 +206,16 @@ pub fn fetch_asset(
         safefs::ensure_dir(&d).with_context(|| format!("creating {}", d.display()))?;
     }
     if let Ok(cached) = fs::read(&path) {
-        if cached.len() as u64 == asset.size && asset.check_digest(&cached).is_ok() {
-            out!("firmware: {} (cached)", path.display());
-            return Ok(path);
+        if cached.len() as u64 == asset.size {
+            if let Ok(verified) = asset.check_digest(&cached) {
+                let how = if verified {
+                    "SHA-256 verified"
+                } else {
+                    "size only: GitHub publishes no SHA-256"
+                };
+                out!("firmware: {} (cached, {how})", path.display());
+                return Ok(path);
+            }
         }
     }
     out!(

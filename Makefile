@@ -50,7 +50,7 @@ image: ## Build the Docker build image (only if missing or the Dockerfile change
 		nice -n $(NICE) $(DOCKER) build --build-arg NICE=$(NICE) -t $(IMAGE) -f $(RUST_DIR)/Dockerfile $(RUST_DIR)
 
 build: image ## Release build of the hdz CLI
-	$(IN_CONTAINER) cargo build --release -p hdz-cli
+	$(IN_CONTAINER) cargo build --release --locked -p hdz-cli
 	@echo "binary: $(RUST_DIR)/target/docker/release/hdz"
 
 test: image ## Run all unit tests

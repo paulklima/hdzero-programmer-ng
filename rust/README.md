@@ -27,13 +27,19 @@ instability in the Python tool, impossible.
 ## Get the binary
 
 - **Releases:** `rs-v*` tags produce a (draft) GitHub release with archives for Linux x86_64 and
-  aarch64, Windows x86_64 and macOS (one universal binary for Apple Silicon and Intel), plus `SHA256SUMS`. Each archive holds `hdz`,
-  `LICENSE` and `THIRD-PARTY-LICENSES`. None is published yet.
-- **Without a Rust toolchain:** every push builds the same archives. Download `hdz-<target>`
-  from the run's *Artifacts* in the repo's Actions tab ("Rust" workflow). GitHub wraps artifacts
+  aarch64 and Windows x86_64, plus `SHA256SUMS`. Each archive holds `hdz`, `LICENSE` and
+  `THIRD-PARTY-LICENSES`. None is published yet. No macOS binary for now: GitHub's macOS runners
+  are scarce (see "Build on a Mac" below).
+- **Without a Rust toolchain:** every push builds the Linux and Windows archives. Download
+  `hdz-<target>` from the run's *Artifacts* in the repo's Actions tab ("Rust" workflow).
+  Maintainers can get a macOS build (one universal binary for Apple Silicon and Intel) by starting
+  the "Rust" workflow by hand: Actions tab → Rust → Run workflow.
+- **Names:** archives use Rust target triples, `<cpu>-<vendor>-<os>[-<abi>]`. In
+  `x86_64-unknown-linux-gnu`, "unknown" is the vendor field (Linux has none; compare `pc-windows`,
+  `apple-darwin`), and `gnu` means glibc. GitHub wraps artifacts
   in a zip; the tar.gz inside keeps the executable bit (else `chmod +x hdz`).
   - Linux binaries are built on Debian 12 and need glibc 2.36 or newer (CI checks this).
-  - macOS: the binary is not signed; clear the quarantine flag with
+  - macOS (manual builds only): the binary is not signed; clear the quarantine flag with
     `xattr -d com.apple.quarantine hdz`.
 - **Build in a Docker container** (only Docker needed; runs at `nice 10`), from the repo root:
   ```bash
@@ -41,8 +47,31 @@ instability in the Python tool, impossible.
   make check      # fmt check + clippy -D warnings + tests (--locked), same as CI
   make help       # all targets; NICE=n changes the priority
   ```
-- **Build natively:** `cd rust && cargo build --release -p hdz-cli` (needs Rust and a C compiler,
-  because libusb is built from source).
+- **Build natively:** `cd rust && cargo build --release --locked -p hdz-cli` (needs Rust and a C
+  compiler, because libusb and ring contain C code). `rust/rust-toolchain.toml` pins the Rust
+  version; rustup installs it automatically.
+
+### Build on a Mac
+
+1. Install the Xcode command line tools (C compiler): `xcode-select --install`
+2. Install Rust with rustup: see https://rustup.rs
+3. Build, from the repository root:
+   ```sh
+   cd rust
+   cargo build --release --locked -p hdz-cli
+   ./target/release/hdz --version
+   ```
+   The binary is `rust/target/release/hdz`, built for your Mac's CPU. For one binary that runs on
+   both Apple Silicon and Intel:
+   ```sh
+   rustup target add aarch64-apple-darwin x86_64-apple-darwin
+   cargo build --release --locked -p hdz-cli --target aarch64-apple-darwin
+   cargo build --release --locked -p hdz-cli --target x86_64-apple-darwin
+   lipo -create -output hdz target/aarch64-apple-darwin/release/hdz \
+       target/x86_64-apple-darwin/release/hdz
+   ```
+A binary you built yourself has no quarantine flag. macOS needs no driver for the CH341. None of
+this has been tested on a real Mac yet; reports are welcome.
 
 ## Linux setup (one time)
 
@@ -81,7 +110,14 @@ result: HDZero VTX (all three chips report 0xEF4014)
 ```
 
 Exit codes (all commands): 0 = success, 1 = error, 2 = invalid command line (clap), 3 = `probe`
-found no known device. With `--wait`, opening the adapter is retried too, so you can start `hdz`
+found no known device, 130 = stopped with Ctrl-C.
+
+**Ctrl-C** is safe. Outside a flash write, `hdz` stops at the next safe point (within about half
+a second), releases the flash chips and exits with 130; a second Ctrl-C quits at once. During a
+flash write (erase, program, verify; a few seconds for the VTX, up to about 30 s for a Monitor
+update) it lets the write finish and stops right after it. Ctrl-C during the backup read stops
+before anything is written. A third Ctrl-C during a write quits at once anyway; the device then
+needs to be flashed again (it isn't bricked: the backup restores it). With `--wait`, opening the adapter is retried too, so you can start `hdz`
 before plugging it in.
 
 Probe options: `--wait SECONDS`, and `--settle-ms MS` (default 20), the delay after each mux

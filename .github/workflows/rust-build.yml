@@ -13,6 +13,10 @@ on:
         description: "Version string in archive names (default: short commit SHA)"
         type: string
         default: ""
+      macos:
+        description: "Also build macOS (scarce runners: manual runs only, see rust/README.md)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,42 +25,50 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The build matrix, as JSON, so macOS can be left out (a static matrix can't skip entries).
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.m.outputs.include }}
+    steps:
+      - id: m
+        env:
+          MACOS: ${{ inputs.macos }}
+        run: |
+          set -euo pipefail
+          # Linux builds run in Debian 12 containers, so the binary needs glibc <= 2.36 (not the
+          # runner's newer glibc). Same Rust version as rust/rust-toolchain.toml.
+          include='[
+            {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-24.04", "container": "rust:1.100.1-bookworm"},
+            {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-24.04-arm", "container": "rust:1.100.1-bookworm"},
+            {"target": "x86_64-pc-windows-msvc", "os": "windows-latest"}'
+          # One universal binary (arm64 + x86_64, joined with lipo) from a single macOS runner;
+          # x86_64 is cross-compiled with Xcode clang (ring and the vendored libusb build fine).
+          if [ "$MACOS" = true ]; then
+            include+=',
+            {"target": "universal-apple-darwin", "os": "macos-latest", "parts": "aarch64-apple-darwin x86_64-apple-darwin"}'
+          fi
+          echo "include=$(jq -c . <<< "${include}]")" >> "$GITHUB_OUTPUT"
+
   build:
     name: build ${{ matrix.target }}
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Linux builds run in Debian 12 containers, so the binary needs glibc <= 2.36
-          # (not the runner's newer glibc).
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-            container: rust:1-bookworm
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-            container: rust:1-bookworm
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-          # One universal binary (arm64 + x86_64, joined with lipo) from a single macOS runner:
-          # macOS runners are scarce, and two macOS jobs per run sat in the queue for long.
-          # x86_64 is cross-compiled with Xcode clang (ring and the vendored libusb build fine).
-          - target: universal-apple-darwin
-            os: macos-latest
-            parts: aarch64-apple-darwin x86_64-apple-darwin
+        include: ${{ fromJSON(needs.plan.outputs.include) }}
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Toolchain
         run: |
-          if [ -z "${{ matrix.container }}" ]; then
-            rustup toolchain install stable --profile minimal
-            rustup default stable
-          fi
+          # rust/rust-toolchain.toml picks the version; rustup installs it on first use.
+          cd rust
           rustup target add ${{ matrix.parts || matrix.target }}
           rustc --version
 
@@ -121,7 +133,7 @@ jobs:
           fi
           ls -l
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: hdz-${{ matrix.target }}
           path: ${{ steps.pkg.outputs.archive }}
