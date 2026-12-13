@@ -36,6 +36,45 @@ pub trait Transport {
     fn write(&mut self, data: &[u8]) -> Result<usize, Error>;
     /// Read one bulk transfer into `buf`; returns the number of bytes read.
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error>;
+
+    /// Write `out` (one bulk transfer, possibly many packets) and read replies until `inbuf` is
+    /// full.
+    ///
+    /// The CH341 only buffers a little reply data, so real backends should read *while* the
+    /// write is in flight, like WCH's kernel driver does. This default runs sequentially, which
+    /// is fine for mocks and small transfers.
+    fn write_read(&mut self, out: &[u8], inbuf: &mut [u8]) -> Result<(), Error> {
+        let written = self.write(out)?;
+        if written != out.len() {
+            return Err(Error::ShortWrite {
+                written,
+                expected: out.len(),
+            });
+        }
+        fill_from(|b| self.read(b), inbuf)
+    }
+}
+
+/// Fill `buf` by calling `read` with packet-sized buffers until it is full.
+pub fn fill_from(
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, Error>,
+    buf: &mut [u8],
+) -> Result<(), Error> {
+    let mut got = 0;
+    let mut packet = [0u8; PACKET_LEN];
+    while got < buf.len() {
+        let n = read(&mut packet)?;
+        if n == 0 {
+            return Err(Error::ShortRead {
+                got,
+                expected: buf.len(),
+            });
+        }
+        let take = n.min(buf.len() - got);
+        buf[got..got + take].copy_from_slice(&packet[..take]);
+        got += take;
+    }
+    Ok(())
 }
 
 /// CH341A protocol on top of a [`Transport`].
@@ -75,27 +114,6 @@ impl<T: Transport> Ch341<T> {
         Ok(())
     }
 
-    fn recv_exact(&mut self, buf: &mut [u8]) -> Result<(), Error> {
-        let mut got = 0;
-        let mut packet = [0u8; PACKET_LEN];
-        while got < buf.len() {
-            let n = self.transport.read(&mut packet)?;
-            if n == 0 {
-                return Err(Error::ShortRead {
-                    got,
-                    expected: buf.len(),
-                });
-            }
-            let take = n.min(buf.len() - got);
-            buf[got..got + take].copy_from_slice(&packet[..take]);
-            got += take;
-        }
-        if self.trace {
-            eprintln!("< {}", hex(buf));
-        }
-        Ok(())
-    }
-
     /// `CH341SetOutput`: set direction and level of the GPIO/data pins.
     pub fn set_output(&mut self, enable: u8, dir: u32, data: u32) -> Result<(), Error> {
         self.send(&set_output_packet(enable, dir, data))
@@ -115,13 +133,28 @@ impl<T: Transport> Ch341<T> {
         data.and(release)
     }
 
+    /// SPI data in batches of up to [`SPI_BATCH_PACKETS`] packets per USB write, the way WCH's
+    /// library does it (one bulk write, then one 31-byte reply per packet).
     fn spi_data(&mut self, buf: &mut [u8]) -> Result<(), Error> {
-        let mut rx = [0u8; SPI_MAX_CHUNK];
-        for chunk in buf.chunks_mut(SPI_MAX_CHUNK) {
-            self.send(&spi_packet(chunk))?;
-            let rx = &mut rx[..chunk.len()];
-            self.recv_exact(rx)?;
-            for (dst, src) in chunk.iter_mut().zip(rx.iter()) {
+        let batch_len = SPI_BATCH_PACKETS * SPI_MAX_CHUNK;
+        let mut out = Vec::with_capacity(SPI_BATCH_PACKETS * PACKET_LEN);
+        let mut rx = vec![0u8; batch_len.min(buf.len())];
+        for batch in buf.chunks_mut(batch_len) {
+            out.clear();
+            // Every packet except the very last one of the transfer is a full 32 bytes, so the
+            // packets stay aligned to the endpoint's packet boundaries.
+            for chunk in batch.chunks(SPI_MAX_CHUNK) {
+                out.extend_from_slice(&spi_packet(chunk));
+            }
+            let rx = &mut rx[..batch.len()];
+            if self.trace {
+                eprintln!("> {}", hex(&out));
+            }
+            self.transport.write_read(&out, rx)?;
+            if self.trace {
+                eprintln!("< {}", hex(rx));
+            }
+            for (dst, src) in batch.iter_mut().zip(rx.iter()) {
                 *dst = src.reverse_bits();
             }
         }
@@ -136,11 +169,20 @@ impl<T: Transport> Ch341<T> {
     }
 }
 
+/// Hex dump for traces; long buffers are truncated.
 fn hex(data: &[u8]) -> String {
-    data.iter()
+    const MAX: usize = 40;
+    let shown = data
+        .iter()
+        .take(MAX)
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    if data.len() > MAX {
+        format!("{shown} ... ({} bytes)", data.len())
+    } else {
+        shown
+    }
 }
 
 #[cfg(test)]
@@ -198,9 +240,11 @@ mod tests {
         let mut buf = [0u8; 40];
         dev.spi_transfer(&mut buf).unwrap();
         let mock = dev.into_inner();
-        assert_eq!(mock.writes.len(), 4); // CS, 31-byte packet, 9-byte packet, CS release
-        assert_eq!(mock.writes[1].len(), 32);
-        assert_eq!(mock.writes[2].len(), 10);
+        // CS, one batched write (32-byte packet + 10-byte packet), CS release
+        assert_eq!(mock.writes.len(), 3);
+        assert_eq!(mock.writes[1].len(), 42);
+        assert_eq!(mock.writes[1][0], 0xA8);
+        assert_eq!(mock.writes[1][32], 0xA8);
     }
 
     #[test]

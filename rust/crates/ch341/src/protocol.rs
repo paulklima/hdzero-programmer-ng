@@ -24,6 +24,9 @@ pub const I2C_STM_SET: u8 = 0x60;
 /// Maximum SPI payload per packet (packet minus the command byte).
 pub const SPI_MAX_CHUNK: usize = PACKET_LEN - 1;
 
+/// SPI packets per batched USB write (WCH's library uses up to 4 KB; 32 packets = 1 KB).
+pub const SPI_BATCH_PACKETS: usize = 32;
+
 /// D0–D5 idle level: all chip selects (D0–D2) high.
 pub const UIO_CS_IDLE: u8 = 0x37;
 /// D0–D5 with CS0 (D0) low.

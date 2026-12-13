@@ -15,4 +15,5 @@ path = "src/main.rs"
 anyhow.workspace = true
 ch341 = { path = "../ch341" }
 clap.workspace = true
+crc32fast = "1"
 hdzero-core = { path = "../hdzero-core" }

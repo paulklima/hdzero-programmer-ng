@@ -56,6 +56,32 @@ impl Transport for UsbTransport {
             .read_bulk(EP_IN, buf, self.timeout)
             .map_err(map_err)
     }
+
+    /// Write on a scoped thread while this thread collects the replies, like WCH's kernel driver
+    /// (async write URB, then reads). A blocking write followed by reads could deadlock once the
+    /// CH341's small reply buffer is full.
+    fn write_read(&mut self, out: &[u8], inbuf: &mut [u8]) -> Result<(), Error> {
+        let handle = &self.handle;
+        let timeout = self.timeout;
+        std::thread::scope(|s| {
+            let writer = s.spawn(move || handle.write_bulk(EP_OUT, out, timeout));
+            let read = crate::fill_from(
+                |b| handle.read_bulk(EP_IN, b, timeout).map_err(map_err),
+                inbuf,
+            );
+            let written = writer
+                .join()
+                .expect("USB writer thread panicked")
+                .map_err(map_err)?;
+            if written != out.len() {
+                return Err(Error::ShortWrite {
+                    written,
+                    expected: out.len(),
+                });
+            }
+            read
+        })
+    }
 }
 
 impl Drop for UsbTransport {

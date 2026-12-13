@@ -70,7 +70,23 @@ result: HDZero VTX (all three chips report 0xEF4014)
 
 Exit code: 0 = known device, 2 = no known device, 1 = error.
 
-Interpreting the result:
+## Dump (read-only backup)
+
+```bash
+./hdz dump -o ~/hdz-dumps                        # VTX: chip 0 (1 MiB); Monitor: chips 0,1,2
+./hdz dump -o ~/hdz-dumps --length 64k --verify  # only the VTX firmware area, read twice
+./hdz dump --chip 1                              # a single mux position
+```
+
+Files are named `hdzero-<vtx|monitor>-chip<N>-<JEDEC>.bin`, and the CRC32 is printed. Existing
+files are never overwritten without `--force`. When run via `sudo`, the files are handed back to
+the calling user.
+
+Speed: SPI data goes out in batches of 32 packets per USB write, with replies read in parallel (as
+WCH's driver does). Each 31-byte reply is still its own USB transfer, so expect roughly tens of
+KiB/s to a few hundred. A 16 MiB Monitor chip takes minutes.
+
+## Interpreting the probe
 - **Three matching known IDs:** the mux packet and the SPI path are verified.
 - **`0xFFFFFF` or `0x000000` everywhere:** SPI is not working (CS, bit order, wiring or power).
   Run with `-v` and compare with a `usbmon` capture of the official tool.
