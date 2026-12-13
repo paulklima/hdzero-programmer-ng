@@ -77,10 +77,14 @@ pub fn fill_from(
     Ok(())
 }
 
+/// Receives trace lines (`>` = to device, `<` = from device).
+pub type TraceSink = Box<dyn FnMut(&str)>;
+
 /// CH341A protocol on top of a [`Transport`].
 pub struct Ch341<T: Transport> {
     transport: T,
     trace: bool,
+    sink: Option<TraceSink>,
 }
 
 impl<T: Transport> Ch341<T> {
@@ -88,12 +92,25 @@ impl<T: Transport> Ch341<T> {
         Self {
             transport,
             trace: false,
+            sink: None,
         }
     }
 
-    /// Print every packet to stderr (`>` = to device, `<` = from device).
+    /// Trace every packet (`>` = to device, `<` = from device); to stderr unless a sink is set.
     pub fn set_trace(&mut self, on: bool) {
         self.trace = on;
+    }
+
+    /// Send trace lines to `sink` instead of stderr (e.g. console + log file).
+    pub fn set_trace_sink(&mut self, sink: impl FnMut(&str) + 'static) {
+        self.sink = Some(Box::new(sink));
+    }
+
+    fn emit(&mut self, line: &str) {
+        match &mut self.sink {
+            Some(sink) => sink(line),
+            None => eprintln!("{line}"),
+        }
     }
 
     pub fn into_inner(self) -> T {
@@ -102,7 +119,7 @@ impl<T: Transport> Ch341<T> {
 
     fn send(&mut self, data: &[u8]) -> Result<(), Error> {
         if self.trace {
-            eprintln!("> {}", hex(data));
+            self.emit(&format!("> {}", hex(data)));
         }
         let written = self.transport.write(data)?;
         if written != data.len() {
@@ -148,11 +165,11 @@ impl<T: Transport> Ch341<T> {
             }
             let rx = &mut rx[..batch.len()];
             if self.trace {
-                eprintln!("> {}", hex(&out));
+                self.emit(&format!("> {}", hex(&out)));
             }
             self.transport.write_read(&out, rx)?;
             if self.trace {
-                eprintln!("< {}", hex(rx));
+                self.emit(&format!("< {}", hex(rx)));
             }
             for (dst, src) in batch.iter_mut().zip(rx.iter()) {
                 *dst = src.reverse_bits();

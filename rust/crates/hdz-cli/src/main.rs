@@ -1,3 +1,5 @@
+mod runlog;
+
 use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -8,8 +10,12 @@ use anyhow::{bail, Context};
 use ch341::{usb::UsbTransport, Ch341};
 use clap::{Args, Parser, Subcommand};
 use hdzero_core::{flash, flash_name, select_flash, Detected, FlashSelect, ProbeReport};
+use runlog::{errln, out};
 
 type Dev = Ch341<UsbTransport>;
+
+/// Default output directory for dumps and logs (relative to the current directory).
+const DEFAULT_OUT: &str = "hdz-dumps";
 
 /// Unofficial HDZero programmer (Rust). Not affiliated with HDZero / Divimath.
 #[derive(Parser)]
@@ -18,6 +24,19 @@ struct Cli {
     /// Print every USB packet (compare with a usbmon capture)
     #[arg(short, long, global = true)]
     verbose: bool,
+
+    /// Directory for run logs (every run writes one, with timings)
+    #[arg(
+        long,
+        global = true,
+        default_value = "hdz-dumps/logs",
+        value_name = "DIR"
+    )]
+    log_dir: PathBuf,
+
+    /// Don't write a run log
+    #[arg(long, global = true)]
+    no_log: bool,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -36,7 +55,7 @@ enum Cmd {
         probe: ProbeArgs,
 
         /// Output directory
-        #[arg(short, long, default_value = ".")]
+        #[arg(short, long, default_value = DEFAULT_OUT)]
         out: PathBuf,
 
         /// Only read the first N bytes of each chip (e.g. 64k for the VTX firmware area).
@@ -59,6 +78,15 @@ enum Cmd {
     },
 }
 
+impl Cmd {
+    fn name(&self) -> &'static str {
+        match self {
+            Cmd::Probe { .. } => "probe",
+            Cmd::Dump { .. } => "dump",
+        }
+    }
+}
+
 #[derive(Args)]
 struct ProbeArgs {
     /// Keep probing for up to this many seconds until a device is detected
@@ -73,10 +101,82 @@ struct ProbeArgs {
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Durations of the individual operations of a run, printed as a summary at the end.
+#[derive(Default)]
+struct Timings(Vec<(String, Option<usize>, f64)>);
+
+impl Timings {
+    /// Run `f`, log how long it took (and the throughput if `bytes` is given).
+    fn time<R>(
+        &mut self,
+        name: &str,
+        bytes: Option<usize>,
+        f: impl FnOnce() -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        let t = Instant::now();
+        let result = f();
+        let secs = t.elapsed().as_secs_f64();
+        let status = if result.is_ok() { "" } else { "  (failed)" };
+        out!("time: {name}: {}{status}", fmt_duration(secs, bytes));
+        self.0.push((name.to_string(), bytes, secs));
+        result
+    }
+
+    fn summary(&self) {
+        if self.0.is_empty() {
+            return;
+        }
+        out!("timing summary:");
+        for (name, bytes, secs) in &self.0 {
+            out!("  {name:<28} {}", fmt_duration(*secs, *bytes));
+        }
+        out!(
+            "  {:<28} {}",
+            "total (since start)",
+            fmt_duration(runlog::elapsed(), None)
+        );
+    }
+}
+
+fn fmt_duration(secs: f64, bytes: Option<usize>) -> String {
+    match bytes {
+        Some(b) => format!(
+            "{secs:8.3}s  {:>9}  {:6.0} KiB/s",
+            human(b),
+            b as f64 / 1024.0 / secs.max(1e-6)
+        ),
+        None => format!("{secs:8.3}s"),
+    }
+}
+
 fn main() -> ExitCode {
+    runlog::start();
     let cli = Cli::parse();
+
+    if !cli.no_log {
+        match runlog::init(&cli.log_dir, cli.cmd.name()) {
+            Ok(path) => {
+                let (y, mo, d, h, mi, s) = runlog::utc_now();
+                runlog::write_line(&format!(
+                    "hdz {}  started {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC",
+                    env!("CARGO_PKG_VERSION")
+                ));
+                runlog::write_line(&format!(
+                    "command: {}",
+                    std::env::args().collect::<Vec<_>>().join(" ")
+                ));
+                if let Ok(user) = std::env::var("SUDO_USER") {
+                    runlog::write_line(&format!("sudo user: {user}"));
+                }
+                eprintln!("log: {}", path.display());
+            }
+            Err(e) => eprintln!("warning: no run log ({}): {e}", cli.log_dir.display()),
+        }
+    }
+
+    let mut timings = Timings::default();
     let result = match cli.cmd {
-        Cmd::Probe { probe } => probe_cmd(cli.verbose, &probe),
+        Cmd::Probe { probe } => probe_cmd(cli.verbose, &probe, &mut timings),
         Cmd::Dump {
             probe,
             out,
@@ -84,12 +184,24 @@ fn main() -> ExitCode {
             chip,
             verify,
             force,
-        } => dump_cmd(cli.verbose, &probe, out, length, chip, verify, force),
+        } => dump_cmd(
+            cli.verbose,
+            &probe,
+            DumpOpts {
+                out,
+                length,
+                chips: chip,
+                verify,
+                force,
+            },
+            &mut timings,
+        ),
     };
+    timings.summary();
     match result {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            errln!("error: {e:#}");
             ExitCode::FAILURE
         }
     }
@@ -99,6 +211,10 @@ fn open(verbose: bool) -> anyhow::Result<Dev> {
     let transport = UsbTransport::open().context("opening CH341")?;
     let mut dev = Ch341::new(transport);
     dev.set_trace(verbose);
+    dev.set_trace_sink(|line| {
+        eprintln!("{line}");
+        runlog::write_line(line);
+    });
     Ok(dev)
 }
 
@@ -114,7 +230,7 @@ fn detect(dev: &mut Dev, args: &ProbeArgs) -> anyhow::Result<ProbeReport> {
             break report;
         }
         if attempts == 1 {
-            eprintln!(
+            errln!(
                 "no device detected yet, retrying for up to {}s ...",
                 args.wait
             );
@@ -124,48 +240,56 @@ fn detect(dev: &mut Dev, args: &ProbeArgs) -> anyhow::Result<ProbeReport> {
         std::thread::sleep(POLL_INTERVAL);
     };
     if attempts > 1 {
-        println!("attempts: {attempts}");
+        out!("attempts: {attempts}");
     }
     Ok(report)
 }
 
 fn print_report(report: &ProbeReport) {
     for (i, id) in report.ids.iter().enumerate() {
-        println!(
+        out!(
             "flash {i}: 0x{id:06X}  {}",
             flash_name(*id).unwrap_or("unknown")
         );
     }
     match report.detected {
         Detected::Vtx { flash_id } => {
-            println!("result: HDZero VTX (all three chips report 0x{flash_id:06X})")
+            out!("result: HDZero VTX (all three chips report 0x{flash_id:06X})")
         }
-        Detected::Monitor => println!(
+        Detected::Monitor => out!(
             "result: HDZero Monitor (chip 1 reports 0x{:06X})",
             hdzero_core::MONITOR_FLASH_ID
         ),
         Detected::Unknown => {
             if report.ids.iter().all(|&id| id == 0xFF_FFFF || id == 0) {
-                println!(
+                out!(
                     "result: no flash chip answered. Check: Monitor powered on? VTX cable in the \
                      right programmer socket and the right way round? Try --wait 10"
                 );
             } else {
-                println!("result: flash chips answered, but not as a known HDZero device");
+                out!("result: flash chips answered, but not as a known HDZero device");
             }
         }
     }
 }
 
-fn probe_cmd(verbose: bool, args: &ProbeArgs) -> anyhow::Result<ExitCode> {
-    let mut dev = open(verbose)?;
-    let report = detect(&mut dev, args)?;
+fn probe_cmd(verbose: bool, args: &ProbeArgs, timings: &mut Timings) -> anyhow::Result<ExitCode> {
+    let mut dev = timings.time("open CH341", None, || open(verbose))?;
+    let report = timings.time("probe", None, || detect(&mut dev, args))?;
     print_report(&report);
     Ok(if report.detected == Detected::Unknown {
         ExitCode::from(2)
     } else {
         ExitCode::SUCCESS
     })
+}
+
+struct DumpOpts {
+    out: PathBuf,
+    length: Option<usize>,
+    chips: Vec<usize>,
+    verify: bool,
+    force: bool,
 }
 
 struct DumpJob {
@@ -177,14 +301,11 @@ struct DumpJob {
 fn dump_cmd(
     verbose: bool,
     args: &ProbeArgs,
-    out: PathBuf,
-    length: Option<usize>,
-    chips: Vec<usize>,
-    verify: bool,
-    force: bool,
+    opts: DumpOpts,
+    timings: &mut Timings,
 ) -> anyhow::Result<ExitCode> {
-    let mut dev = open(verbose)?;
-    let report = detect(&mut dev, args)?;
+    let mut dev = timings.time("open CH341", None, || open(verbose))?;
+    let report = timings.time("probe", None, || detect(&mut dev, args))?;
     print_report(&report);
     dev.set_trace(false);
 
@@ -193,10 +314,10 @@ fn dump_cmd(
         Detected::Monitor => ("monitor", vec![0, 1, 2]),
         Detected::Unknown => ("unknown", vec![]),
     };
-    let chips = if chips.is_empty() {
+    let chips = if opts.chips.is_empty() {
         default_chips
     } else {
-        chips
+        opts.chips
     };
     if chips.is_empty() {
         bail!("no known HDZero device detected; pass --chip to dump anyway");
@@ -208,24 +329,28 @@ fn dump_cmd(
         let id = *report.ids.get(chip).context("--chip must be 0, 1 or 2")?;
         let capacity = flash::capacity_from_jedec(id)
             .with_context(|| format!("chip {chip}: no usable flash ID (0x{id:06X})"))?;
-        let len = length.map_or(capacity, |l| l.min(capacity));
-        let path = out.join(format!("hdzero-{kind}-chip{chip}-{id:06X}.bin"));
-        if path.exists() && !force {
+        let len = opts.length.map_or(capacity, |l| l.min(capacity));
+        let path = opts
+            .out
+            .join(format!("hdzero-{kind}-chip{chip}-{id:06X}.bin"));
+        if path.exists() && !opts.force {
             bail!("{} exists (use --force to overwrite)", path.display());
         }
         jobs.push(DumpJob { chip, len, path });
     }
-    if !out.exists() {
-        fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
-        give_to_sudo_user(&out);
-    }
+    runlog::ensure_dir(&opts.out).with_context(|| format!("creating {}", opts.out.display()))?;
 
     for job in &jobs {
         select_flash(&mut dev, FlashSelect::CHIPS[job.chip])?;
-        let data = read_with_progress(&mut dev, &format!("chip {}", job.chip), job.len)?;
-        if verify {
-            let again =
-                read_with_progress(&mut dev, &format!("chip {} verify", job.chip), job.len)?;
+        let label = format!("chip {} read", job.chip);
+        let data = timings.time(&label, Some(job.len), || {
+            read_with_progress(&mut dev, &label, job.len)
+        })?;
+        if opts.verify {
+            let label = format!("chip {} verify read", job.chip);
+            let again = timings.time(&label, Some(job.len), || {
+                read_with_progress(&mut dev, &label, job.len)
+            })?;
             if let Some(pos) = data.iter().zip(&again).position(|(a, b)| a != b) {
                 bail!(
                     "chip {}: verify failed, first difference at 0x{pos:06X} \
@@ -236,21 +361,24 @@ fn dump_cmd(
                 );
             }
         }
-        fs::write(&job.path, &data).with_context(|| format!("writing {}", job.path.display()))?;
-        give_to_sudo_user(&job.path);
-        println!(
+        timings.time(&format!("chip {} write file", job.chip), None, || {
+            fs::write(&job.path, &data).with_context(|| format!("writing {}", job.path.display()))
+        })?;
+        runlog::give_to_sudo_user(&job.path);
+        out!(
             "chip {}: {} bytes -> {}  crc32 {:08X}{}",
             job.chip,
             job.len,
             job.path.display(),
             crc32fast::hash(&data),
-            if verify { "  (verified)" } else { "" }
+            if opts.verify { "  (verified)" } else { "" }
         );
     }
     select_flash(&mut dev, FlashSelect::Release)?;
     Ok(ExitCode::SUCCESS)
 }
 
+/// Read with a live progress line on the console (the log only gets the timing line).
 fn read_with_progress(dev: &mut Dev, label: &str, len: usize) -> anyhow::Result<Vec<u8>> {
     let mut data = vec![0u8; len];
     let start = Instant::now();
@@ -270,21 +398,8 @@ fn read_with_progress(dev: &mut Dev, label: &str, len: usize) -> anyhow::Result<
         }
     })
     .with_context(|| format!("{label}: reading flash"))?;
-    eprintln!("({:.1}s)", start.elapsed().as_secs_f64());
+    eprintln!();
     Ok(data)
-}
-
-/// When run via `sudo`, hand the file back to the calling user instead of leaving it owned by root.
-fn give_to_sudo_user(path: &std::path::Path) {
-    #[cfg(unix)]
-    {
-        let id = |var| std::env::var(var).ok().and_then(|v| v.parse::<u32>().ok());
-        if let (Some(uid), Some(gid)) = (id("SUDO_UID"), id("SUDO_GID")) {
-            let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 fn human(n: usize) -> String {

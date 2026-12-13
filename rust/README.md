@@ -73,10 +73,15 @@ Exit code: 0 = known device, 2 = no known device, 1 = error.
 ## Dump (read-only backup)
 
 ```bash
-./hdz dump -o ~/hdz-dumps                        # VTX: chip 0 (1 MiB); Monitor: chips 0,1,2
-./hdz dump -o ~/hdz-dumps --length 64k --verify  # only the VTX firmware area, read twice
-./hdz dump --chip 1                              # a single mux position
+./hdz dump                         # → hdz-dumps/  (VTX: chip 0, 1 MiB; Monitor: chips 0,1,2)
+./hdz dump --length 64k --verify   # only the VTX firmware area, read twice
+./hdz dump --chip 1 -o other/dir   # a single mux position, custom directory
 ```
+
+**Run log:** every command writes `hdz-dumps/logs/<UTC time>-<command>.log` with the full console
+output (including `-v` traces), each line stamped with the time since start, plus a timing summary
+per operation (open, probe, each read/verify, file write, with KiB/s). Use `--log-dir` to change
+the location, or `--no-log` to switch it off.
 
 Files are named `hdzero-<vtx|monitor>-chip<N>-<JEDEC>.bin`, and the CRC32 is printed. Existing
 files are never overwritten without `--force`. When run via `sudo`, the files are handed back to
