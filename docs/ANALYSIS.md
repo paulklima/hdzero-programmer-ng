@@ -1,6 +1,8 @@
 # HDZero Programmer: analysis and plan
 
-Status: draft, 2026-12-13. Based on official `hd-zero/hdzero-programmer` `main` at `85a497e`
+Status: living document, last updated 2026-12-13. Direction decided (section 1); the Rust CLI
+supports VTX and Monitor, verified on hardware (progress in section 5).
+The upstream analysis is based on official `hd-zero/hdzero-programmer` `main` at `85a497e`
 (v2.1.0, 2026-03-02), `FiorixF1/hdzero-programmer` `main` at `66aaffd` (2026-11-02), and the
 device repos in the `hd-zero` GitHub org.
 
@@ -75,7 +77,7 @@ WCH's `libch347.so` and the `ch34x_pis` kernel module) has been retired. File re
   | switch2 | `0xC800` | D7, D6, D3 |
   | release | `0xC200` | |
 
-  Note: CLAUDE.md says `0xc300` for switch2; all code bases use `0xC800`.
+  `0xC800` for switch2 is what all code bases use (an early CLAUDE.md said `0xc300`; fixed).
 - Standard SPI NOR commands: `9F` (ID), `06`/`04` (write enable/disable), `05` (status), `02`
   (page program, 256 B), `03` (read), `20` (4K erase), `D8` (64K erase), `C7` (chip erase).
 - I2C: `CH341ReadI2C` / `CH341WriteI2C`, 7-bit device address.
@@ -227,7 +229,11 @@ Found in official v2.1.0 (Fiorix patches some of the symptoms):
 Result: a single static binary for Linux and Windows (macOS possible), with no 32-bit Python
 requirement.
 
-### Main technical risk
+### Main technical risk (resolved)
+
+**Resolved 2026-12-13:** the `SetOutput` mux was decoded statically from `libch347.so` and
+verified on hardware the same day (Monitor and VTX); see [`CH341-PROTOCOL.md`](CH341-PROTOCOL.md).
+The original assessment, for reference:
 
 The CH341 SPI stream (`0xA8`, LSB-first bytes), UIO (`0xAB`) and I2C (`0xAA`) commands are
 publicly reverse-engineered (flashrom `ch341a_spi.c`, out-of-tree I2C drivers).
@@ -240,24 +246,32 @@ hardware.
 
 **Update 2026-12-13:** decoded statically from WCH's `libch347.so`. `SetOutput` is a single
 11-byte bulk OUT `A1 6A …`, and SPI, CS and I2C were decoded too. See
-[`CH341-PROTOCOL.md`](CH341-PROTOCOL.md). The risk drops to "verify on hardware".
+[`CH341-PROTOCOL.md`](CH341-PROTOCOL.md). No usbmon capture was needed.
 
 ### Phases and rough effort
 
-1. CH341 layer + VTX CLI (`detect`, `dump`, `flash`, `verify`), checked against the usbmon
-   capture: about 1 week.
+1. CH341 layer + VTX CLI (`detect`, `dump`, `flash`, `verify`): about 1 week.
+   **Done** (2026-12-13): `probe`, `dump`, `flash-vtx` with backup and full read-back verify,
+   verified on hardware (rusb and nusb backends).
 2. Monitor: flash, settings, heartbeat: 2–3 days.
-3. Event VRX with status polling: 1–2 days.
+   **Done** (2026-12-13): `flash-monitor` (changed blocks only), `monitor` settings and heartbeat,
+   verified on hardware.
+3. Event VRX with status polling: 1–2 days. **Not started**; mux values unverified.
 4. Radio: `serialport` + `espflash` + XMODEM: 3–4 days. Linux serial behaviour is untested in
-   the Python version either.
+   the Python version either. **Not started.**
 5. GUI, release browser, CRC-based firmware detection: about 1 week.
+   **Partly:** `releases` lists and downloads official firmware (CLI); no GUI, no CRC detection.
 
 That is about 3–4 weeks to feature parity. Phases 1–3 cover what the Linux fork does today.
+The CLI is single-threaded so far, so the device actor above is not built yet.
+Release builds (Linux x86_64/aarch64, Windows, macOS arm64/x86_64) run in CI; draft releases on
+`rs-v*` tags.
 
 ### Safety rules
 
 - Always offer a flash dump before writing.
-- Keep the Python tool as the reference implementation while testing.
+- Use the official Python tool (unchanged upstream, Windows) as the reference implementation
+  while testing.
 - Never touch the VTX EEPROM (the hdzero-vtx README warns against it).
 - Test on a spare device first.
 
@@ -266,15 +280,16 @@ That is about 3–4 weeks to feature parity. Phases 1–3 cover what the Linux f
 ## 6. Repository layout
 
 ```
-/            Python tool (official upstream history + our fixes)
+/            official Python tool (upstream, kept unchanged)
 /rust/       cargo workspace: ch341 (USB layer), hdzero-core (devices/protocols), cli, gui, wasm transport
 /web/        web flasher (WebUSB / Web Serial), uses the Rust core via WASM
-/docs/       this analysis, protocol notes, usbmon captures
-.github/workflows/  upstream watch; later: Rust release builds (linux x86_64/aarch64, windows, macos), GitHub Pages
+/docs/       this analysis, protocol notes, reviews, retros
+.github/workflows/  upstream watch (incl. VTX target drift), Rust CI, Rust release builds
+             (linux x86_64/aarch64, windows, macos arm64/x86_64); later: GitHub Pages
 ```
 
-Release tags use prefixes so the tools can be released independently: `py-v…`, `rs-v…`
-(the web version deploys continuously to GitHub Pages).
+Release tags use prefixes so the tools can be released independently: `rs-v…` (`py-v…` was
+planned for the dropped Python track; the web version will deploy continuously to GitHub Pages).
 
 ---
 
@@ -283,9 +298,10 @@ Release tags use prefixes so the tools can be released independently: `py-v…`,
 - What reads the VTX target-ID byte at `0x10000`? The VTX `.c` sources never reference `VTX_ID`.
 - What is the "8339" chip in the monitor, and what does the 2560 offset in the Event VRX header
   mean?
-- The exact USB packet behind `CH341SetOutput` (answered by the usbmon capture).
-- License: the official programmer has no license file. This needs clarifying before
-  redistributing or deriving code (the VTX firmware is GPL-3.0).
+- ~~The exact USB packet behind `CH341SetOutput`.~~ Answered: decoded statically, verified on
+  hardware (2026-12-13, [`CH341-PROTOCOL.md`](CH341-PROTOCOL.md)).
+- License: the official programmer has no license file, so its code is not redistributed or
+  derived from. `rust/` and `web/` are GPL-3.0-or-later (decided 2026-12-13).
 
 ## 8. Is the HDZero Programmer still the recommended tool? (checked 2026-12-13)
 
@@ -327,8 +343,8 @@ is only fully true on macOS, ChromeOS and Android.**
 Building blocks:
 - **CH341 devices (VTX dongle, Monitor, Event VRX):** WebUSB. The CH341A in `1a86:5512` mode is a
   vendor-specific class device with bulk endpoints, which WebUSB is allowed to claim. The protocol
-  work is identical to the Rust/libusb track, including the same blocker: the `SetOutput` packet
-  must be captured first.
+  work is identical to the Rust/libusb track. The former blocker, the `SetOutput` packet, is
+  decoded and verified on hardware (2026-12-13).
 - **Radio:** Web Serial for the STM32 CDC port and the CH340. **esptool-js** (Espressif) handles
   ESP32/ESP32-C3. XMODEM is ~150 lines. Proof that this works: the ExpressLRS Web Flasher, which
   HDZero's own docs point to for the radio's ELRS module.
@@ -438,12 +454,13 @@ Notes:
 - **Upstreaming isn't realistic.** Official doesn't merge community PRs, so our repo will be a
   long-lived independent project that tracks official for device support (flash IDs, new
   products, firmware sources).
-- **The key missing piece is the same for everyone:** no open, hardware-verified implementation of
-  the CH341 output-pin switch (`CH341SetOutput`, `0x4300`/`0x8300`/`0xC800`/`0xC200`) exists. Without it
+- **The key missing piece was the same for everyone** (now solved here, see below): no open,
+  hardware-verified implementation of
+  the CH341 output-pin switch (`CH341SetOutput`, `0x4300`/`0x8300`/`0xC800`/`0xC200`) existed. Without it
   a libusb tool cannot detect a VTX correctly (all 3 chips) or handle the Monitor or Event VRX at all.
   The `ch34x_pis` kernel driver is only a USB pipe; the packet is built in the closed `libch347.so`.
-  Capturing it with usbmon on real hardware is the first task of the Rust track. It would also
-  benefit the Python track if we want to drop the WCH `.so` and kernel module there too.
+  **Done 2026-12-13:** decoded statically instead of with usbmon, and verified on hardware with the
+  Rust tool ([`CH341-PROTOCOL.md`](CH341-PROTOCOL.md)).
 - **Our niche:** the only multi-device (VTX, Monitor, EVRX, Radio) Linux tool, with real
-  verification, no kernel module (after the libusb switch), and binary releases. Neither official nor
+  verification, no kernel module (userspace libusb/nusb), and binary releases. Neither official nor
   any fork currently offers that combination.

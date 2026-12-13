@@ -1,0 +1,114 @@
+# Reusable workflow: builds the `hdz` release binaries and packages them as archives.
+# Called by rust.yml (CI artifacts) and release.yml (draft GitHub release on rs-v* tags).
+#
+# Each archive (tar.gz on Unix, keeps the exec bit; zip on Windows) contains:
+#   hdz-<version>-<target>/{hdz[.exe], LICENSE, THIRD-PARTY-LICENSES}
+# and is uploaded as artifact "hdz-<target>".
+name: Rust build (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Version string in archive names (default: short commit SHA)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds run in Debian 12 containers, so the binary needs glibc <= 2.36
+          # (not the runner's newer glibc).
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            container: rust:1-bookworm
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            container: rust:1-bookworm
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          # No Intel macOS runner needed: cross-compiled on the arm64 runner with Xcode clang
+          # (rustls + ring and the vendored libusb C sources both build for x86_64 this way).
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            cross: true
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Toolchain
+        run: |
+          if [ -z "${{ matrix.container }}" ]; then
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+          rustup target add "${{ matrix.target }}"
+          rustc --version
+
+      - name: Build
+        working-directory: rust
+        run: cargo build --release --locked -p hdz-cli --target "${{ matrix.target }}"
+
+      - name: Check glibc requirement (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          max=$(objdump -T "rust/target/${{ matrix.target }}/release/hdz" \
+                | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n1)
+          echo "highest glibc symbol version: $max"
+          if [ "$(printf '%s\n2.36\n' "$max" | sort -V | tail -n1)" != "2.36" ]; then
+            echo "::error::binary needs glibc $max, more than Debian 12 (2.36)"
+            exit 1
+          fi
+
+      - name: Smoke test
+        if: ${{ !matrix.cross }}
+        run: rust/target/${{ matrix.target }}/release/hdz --version
+
+      - name: Package
+        id: pkg
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VERSION:-${GITHUB_SHA::7}}"
+          case "$version" in *[!A-Za-z0-9._-]*) echo "::error::bad version '$version'"; exit 1;; esac
+          name="hdz-${version}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          exe=hdz; [ "${{ runner.os }}" = Windows ] && exe=hdz.exe
+          cp "rust/target/${{ matrix.target }}/release/$exe" "dist/$name/"
+          cp rust/LICENSE "dist/$name/LICENSE"
+          py=$(command -v python3 || command -v python)
+          "$py" scripts/third-party-licenses.py --target "${{ matrix.target }}" \
+            -o "dist/$name/THIRD-PARTY-LICENSES"
+          cd dist
+          if [ "${{ runner.os }}" = Windows ]; then
+            7z a -tzip "$name.zip" "$name" >/dev/null
+            echo "archive=dist/$name.zip" >> "$GITHUB_OUTPUT"
+          else
+            chmod 755 "$name/hdz"
+            tar -czf "$name.tar.gz" "$name"
+            echo "archive=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+          ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hdz-${{ matrix.target }}
+          path: ${{ steps.pkg.outputs.archive }}
+          if-no-files-found: error

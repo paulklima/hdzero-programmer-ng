@@ -6,7 +6,7 @@
 #
 #   make build       release binary -> rust/target/docker/release/hdz
 #   make test        unit tests
-#   make check       fmt check + clippy + tests (same as CI)
+#   make check       fmt check + clippy (-D warnings) + tests, all --locked (same as the CI check job)
 #   make help        all targets
 
 DOCKER   ?= docker
@@ -54,10 +54,10 @@ build: image ## Release build of the hdz CLI
 	@echo "binary: $(RUST_DIR)/target/docker/release/hdz"
 
 test: image ## Run all unit tests
-	$(IN_CONTAINER) cargo test --workspace
+	$(IN_CONTAINER) cargo test --workspace --locked
 
-clippy: image ## Lint with clippy
-	$(IN_CONTAINER) cargo clippy --workspace --all-targets
+clippy: image ## Lint with clippy (warnings are errors)
+	$(IN_CONTAINER) cargo clippy --workspace --all-targets --locked -- -D warnings
 
 fmt: image ## Format the code (rustfmt)
 	$(IN_CONTAINER) cargo fmt --all
@@ -65,7 +65,7 @@ fmt: image ## Format the code (rustfmt)
 fmt-check: image ## Check formatting without changing files
 	$(IN_CONTAINER) cargo fmt --all -- --check
 
-check: fmt-check clippy test ## Everything CI checks
+check: fmt-check clippy test ## fmt check + clippy -D warnings + tests (same as the CI check job)
 
 shell: image ## Interactive shell in the build container (low priority)
 	$(DOCKER) run --rm -it $(DOCKER_USER) -v "$(CURDIR)":/work -w /work/$(RUST_DIR) $(CONTAINER_ENV) \

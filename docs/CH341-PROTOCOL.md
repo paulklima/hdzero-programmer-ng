@@ -8,9 +8,11 @@ BuildID `904353823db4ca36bc6836099457d1a88091aaf5`, sha256 prefix `90176993c885a
 shipped in the retired Linux fork), plus the open-source `ch34x_pis` kernel driver V1.5. The
 analysis was done for interoperability; the library is not redistributed here.
 
-**Status:** statically derived. **SetOutput mux, CS0, SPI stream and bit order were verified on
-hardware on 2026-12-13** with `hdz probe` (Rust, libusb, no WCH driver) against an HDZero
-Monitor. Items still marked ⚠ (I2C packing, other CS indices, Event VRX mux values) are unverified.
+**Status:** statically derived, then verified on hardware on 2026-12-13 with `hdz` (Rust, libusb
+and nusb, no WCH driver) on an HDZero Monitor and a Whoop VTX: SetOutput mux (switch0/1/2,
+release), CS0, SPI stream and bit order, I2C packing (Monitor register reads and writes), and
+full flash read, erase, program and verify. Still unverified: CS indices other than
+CS0, the pin-level mux hypothesis (D6/D7), and the Event VRX mux values.
 
 ### Hardware verification log
 
@@ -47,7 +49,9 @@ Dump verification (2026-12-13, `hdz dump`, batched SPI with parallel reads, 119 
   sends a CS release (`AB B7 20`) right after opening. Verified twice on hardware (2026-12-13):
   Ctrl-C mid-dump, then `probe` immediately reads all three chips correctly.
 - Speed: one 31-byte reply per USB transfer with blocking libusb reads gives about 3,900 transfers/s
-  (119 KiB/s, 137 s per 16 MiB). Queuing several reads (nusb) should be several times faster.
+  (119 KiB/s, 137 s per 16 MiB). Queuing several reads (nusb) was expected to be several times
+  faster; **refuted**: the CH341A itself is the limit (see "Read speed is limited by the CH341A
+  itself" below).
 
 Notes from the tests:
 - The Monitor only enumerates on USB when it is **powered on by its own supply**.
@@ -115,7 +119,9 @@ the library bit-reverses SPI bytes in software.
 
 Note: upstream's `set_stream(0/1)` (sending `0x81` / `0x80`) around every SPI transfer only
 toggles the I2C speed bit. It is **not** a chip-select; chip select is done inside `StreamSPI4`.
-A clean reimplementation can drop these calls (⚠ verify).
+A clean reimplementation can drop these calls. Confirmed in practice: `hdz` sends `SetStream` once per
+session (`AA 61 00` in the log above) and none around SPI transfers, and its probe, dump and flash
+work on hardware.
 
 ## `CH34xStreamSPI4(index, iChipSelect, len, buf)`: full-duplex SPI
 
@@ -179,7 +185,11 @@ Monitor behaviour seen on hardware:
 HDZero Monitor: device `0x65`, `write_I2C(dev, reg, byte)` = START, OUT `CA reg byte`, STOP.
 Reads use the register addresses from `docs/ANALYSIS.md` section 3.
 
-## Verification plan (needs hardware)
+## Verification plan (done 2026-12-13)
+
+Done differently than planned: no usbmon capture was needed. `hdz probe` sent the decoded packets
+directly and got the expected IDs (see "Hardware verification log" above); I2C was verified with
+`hdz monitor`. The original plan, for reference:
 
 1. Capture the official tool (or the retired Linux fork in `_legacy/`) with
    `usbmon` + Wireshark (`usb.idVendor == 0x1a86`) while doing VTX "detect" and a Monitor connect.

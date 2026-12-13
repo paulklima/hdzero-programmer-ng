@@ -1,5 +1,6 @@
 # Opens an issue when the official hd-zero/hdzero-programmer gets new commits on main
-# or publishes a release whose tag is not yet in this repository.
+# or publishes a release whose tag is not yet in this repository, and when the VTX target list in
+# hd-zero/hdzero-vtx (src/common.h, release asset names) drifts from rust/crates/hdzero-core/src/vtx.rs.
 name: Upstream watch
 
 on:
@@ -26,8 +27,10 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
+      # Upstream merges land in develop (git-flow), so compare against develop, not the default branch.
       - uses: actions/checkout@v5
         with:
+          ref: develop
           fetch-depth: 0
 
       - name: Fetch upstream
@@ -53,7 +56,7 @@ jobs:
           fi
           base=$(git merge-base HEAD upstream/main)
           {
-            echo "New commits on [\`${UPSTREAM}\`](https://github.com/${UPSTREAM}) \`main\` that are not in our \`main\`:"
+            echo "New commits on [\`${UPSTREAM}\`](https://github.com/${UPSTREAM}) \`main\` that are not in our \`develop\`:"
             echo
             echo '```'
             git log --format='%h %ad %an  %s' --date=short HEAD..upstream/main
@@ -67,7 +70,7 @@ jobs:
             echo
             echo "Compare: https://github.com/${UPSTREAM}/compare/${base}...${sha}"
             echo
-            echo "- [ ] Merge into the Python tool (\`git merge upstream/main\`)"
+            echo "- [ ] Merge on a \`feature/upstream-sync-${sha:0:7}\` branch into \`develop\`"
             echo "- [ ] Port relevant changes (flash IDs, devices, firmware sources/formats) to \`rust/\`"
             echo "- [ ] Port relevant changes to \`web/\`"
           } > body.md
@@ -91,3 +94,20 @@ jobs:
                 "$tag" "$published" "$url" > rel.md
               gh issue create --title "$title" --body-file rel.md --label "$LABEL"
             done
+
+      - name: VTX target drift (hd-zero/hdzero-vtx)
+        run: |
+          set -euo pipefail
+          rc=0
+          python3 scripts/check-vtx-targets.py --markdown vtx.md || rc=$?
+          if [ "$rc" -eq 0 ]; then exit 0; fi
+          if [ "$rc" -ne 1 ]; then echo "::error::check-vtx-targets.py failed (exit $rc)"; exit "$rc"; fi
+          title="Upstream: VTX target list drift (hd-zero/hdzero-vtx)"
+          num=$(gh issue list --state open --label "$LABEL" --limit 500 --json number,title \
+                  --jq ".[] | select(.title == \"$title\") | .number" | head -n1)
+          if [ -n "$num" ]; then
+            gh issue edit "$num" --body-file vtx.md
+            echo "Updated issue #$num"
+          else
+            gh issue create --title "$title" --body-file vtx.md --label "$LABEL"
+          fi

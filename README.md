@@ -7,11 +7,18 @@ Windows**:
 
 | Variant | Location | Status |
 |---|---|---|
-| Rust CLI `hdz` (binary releases planned) | [`rust/`](rust/) | VTX and Monitor: probe, dump, firmware update (with backup and verify), Monitor settings, official firmware download; verified on hardware. Event VRX and Radio not yet. |
+| Rust CLI `hdz` | [`rust/`](rust/) | VTX and Monitor: probe, dump, firmware update (with backup and verify), Monitor settings, official firmware download; verified on hardware. Event VRX and Radio not yet. |
 | Web flasher (WebUSB / Web Serial, nothing to install) | [`web/`](web/) | planned |
 | Official Python tool | repo root | kept **unchanged** from upstream (Windows only), so upstream merges stay trivial; no fork-specific changes are planned |
 
 Background, device protocols and the full plan: [`docs/ANALYSIS.md`](docs/ANALYSIS.md).
+
+**Getting `hdz`:** CI builds binaries for Linux x86_64/aarch64, Windows x86_64 and macOS
+arm64/x86_64 (artifacts of the [Rust workflow](.github/workflows/rust.yml)); tags `rs-v…` attach
+them to a GitHub release (none published yet). Linux builds run on Debian 12, so glibc 2.36 is
+enough (the current build needs only 2.34). The `.tar.gz` archives keep the executable bit; on
+macOS a downloaded binary may need `xattr -d com.apple.quarantine hdz`. Usage:
+[`rust/README.md`](rust/README.md).
 
 > This project is not affiliated with HDZero / Divimath. For the official Windows tool, see
 > [hd-zero.com/document](https://www.hd-zero.com/document) and [docs.hd-zero.com](https://docs.hd-zero.com).
@@ -21,7 +28,9 @@ Background, device protocols and the full plan: [`docs/ANALYSIS.md`](docs/ANALYS
 - `hd-zero/hdzero-programmer` is tracked as `upstream` and **merged** (not rebased) regularly.
 - A scheduled GitHub Action ([`upstream-watch`](.github/workflows/upstream-watch.yml)) opens an
   issue whenever upstream gets new commits or a new release, so device support changes (new flash
-  IDs, products, firmware sources) are also carried over to the Rust and web tools.
+  IDs, products, firmware sources) are also carried over to the Rust and web tools. It also checks
+  the VTX target list in `hd-zero/hdzero-vtx` (`src/common.h` and release asset names) against the
+  Rust tool's table ([`scripts/check-vtx-targets.py`](scripts/check-vtx-targets.py)).
 
 ## License
 
