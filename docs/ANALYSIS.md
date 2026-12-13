@@ -236,6 +236,10 @@ so stock flashrom cannot drive the HDZero mux.
 it reads the VTX flash IDs, then reproduce the exact bytes. This takes 1–2 hours and needs real
 hardware.
 
+**Update 2026-12-13:** decoded statically from WCH's `libch347.so`. `SetOutput` is a single
+11-byte bulk OUT `A1 6A …`, and SPI, CS and I2C were decoded too. See
+[`CH341-PROTOCOL.md`](CH341-PROTOCOL.md). The risk drops to "verify on hardware".
+
 ### Phases and rough effort
 
 1. CH341 layer + VTX CLI (`detect`, `dump`, `flash`, `verify`), checked against the usbmon

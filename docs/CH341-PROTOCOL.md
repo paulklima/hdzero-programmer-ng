@@ -1,0 +1,116 @@
+# CH341A wire protocol, as used by the HDZero Programmer
+
+Goal: talk to the CH341A (`1a86:5512`) directly over USB (libusb / nusb / WebUSB), with no WCH
+kernel module and no vendor library.
+
+**Source:** static disassembly of WCH's Linux library `libch347.so` (x86-64, not stripped,
+BuildID `904353823db4ca36bc6836099457d1a88091aaf5`, sha256 prefix `90176993c885a573`; the copy
+shipped in the retired Linux fork), plus the open-source `ch34x_pis` kernel driver V1.5. The
+analysis was done for interoperability; the library is not redistributed here.
+
+**Status:** statically derived, **not yet verified on hardware**. Items marked ⚠ need a `usbmon`
+capture or a hardware test.
+
+## Transport
+
+- `CH34xWriteData(buf, len)` → ioctl `CH34x_PIPE_DATA_WRITE` → kernel `ch34x_data_write()`, which
+  does a **plain bulk OUT** of the bytes, unchanged (chunks of ≤ 1024). No extra framing.
+- CH341A endpoints: bulk OUT `0x02`, bulk IN `0x82`. Packet size 32 bytes (`CH341_PACKET_LENGTH`).
+- Read paths (`CH34xWriteRead`) do a bulk OUT followed by bulk IN reads.
+
+## `CH34xSetOutput(index, iEnable, iSetDirOut, iSetDataOut)`: GPIO / flash-chip mux
+
+Disassembly of `CH34xSetOutput` (lib offset `0x43f4`). One bulk OUT of **11 bytes**:
+
+| Byte | Value |
+|---|---|
+| 0 | `0xA1` |
+| 1 | `0x6A` |
+| 2 | `iEnable & 0x1F` |
+| 3 | `(iSetDataOut >> 8) & 0xEF`: data, pins D0–D7 (bit 4 forced 0) |
+| 4 | `(iSetDirOut  >> 8) \| 0x10`: direction, pins D0–D7 (bit 4 forced 1) |
+| 5 | `iSetDataOut & 0xFF` |
+| 6 | `iSetDirOut  & 0xFF` |
+| 7 | `(iSetDataOut >> 16) & 0x0F` |
+| 8–10 | `0x00 0x00 0x00` |
+
+The call returns success if the write succeeded and at least 8 bytes were written. Per WCH's API
+docs, `iEnable` bit 0 = data bits 15–8 valid, bit 1 = direction bits 15–8 valid, bit 2 = data 7–0,
+bit 3 = direction 7–0, bit 4 = data 23–16. Bits 15–8 of the API are the CH341 data pins D0–D7.
+
+HDZero calls `SetOutput(0, 0x03, 0x0000FF00, X)`, which gives these exact packets:
+
+| Function | X | Packet |
+|---|---|---|
+| `flash_switch0` | `0x4300` | `A1 6A 03 43 FF 00 00 00 00 00 00` |
+| `flash_switch1` | `0x8300` | `A1 6A 03 83 FF 00 00 00 00 00 00` |
+| `flash_switch2` | `0xC800` | `A1 6A 03 C8 FF 00 00 00 00 00 00` |
+| `flash_release` | `0xC200` | `A1 6A 03 C2 FF 00 00 00 00 00 00` |
+
+Event VRX uses `SetOutput(0, 0x03, 0xFFFFFFFF, X)`:
+
+| X | Packet |
+|---|---|
+| `0xFFFF40FF` | `A1 6A 03 40 FF FF FF 0F 00 00 00` |
+| `0xFFFF80FF` | `A1 6A 03 80 FF FF FF 0F 00 00 00` |
+
+⚠ **Mux hypothesis:** every SPI transfer rewrites D0–D5 through the UIO command (below), so only
+**D6/D7** survive between transfers. The mux is therefore probably a 2-bit select on D6/D7:
+switch0 = D6, switch1 = D7, switch2 = D6+D7, and the Event VRX uses D6 (5680) / D7 (FPGA). That
+also explains why flashrom (UIO only, D0–D5) cannot select the HDZero flash chips. To be confirmed
+on hardware.
+
+## `CH34xSetStream(index, iMode)`
+
+One bulk OUT of 3 bytes: `AA (0x60 | (iMode & 0x0F)) 00`. This is the I2C stream "set" command,
+where bits 1–0 are the I2C speed. Bit 7 (SPI MSB-first) is **kept in the library** and not sent:
+the library bit-reverses SPI bytes in software.
+
+Note: upstream's `set_stream(0/1)` (sending `0x81` / `0x80`) around every SPI transfer only
+toggles the I2C speed bit. It is **not** a chip-select; chip select is done inside `StreamSPI4`.
+A clean reimplementation can drop these calls (⚠ verify).
+
+## `CH34xStreamSPI4(index, iChipSelect, len, buf)`: full-duplex SPI
+
+Goes through `CH34xStreamSPIx` (offset `0x5150`).
+
+1. **CS assert** (only if `iChipSelect & 0x80`): UIO stream
+   `AB  (0x80 | v)  (0x40 | 0x3F)  20`, padded to a 32-byte packet, where `v` depends on
+   `iChipSelect & 3`. The values are `0x36` (D0 low), `0x35` (D1 low), `0x33` (D2 low) and `0x27`;
+   the exact mapping from index to value is ⚠ to be confirmed, but HDZero uses `0x80`, so CS0 = D0
+   and `v = 0x36`.
+2. **Data:** for each chunk of up to 31 bytes, `A8 <bytes…>` in 32-byte packets. Bytes are
+   **bit-reversed** (the CH341 shifts LSB-first; the library reverses for MSB-first mode). The device
+   returns the same number of bytes on bulk IN, also bit-reversed.
+3. **CS deassert:** `AB B7 20` (`0x80 | 0x37` = D0–D2 high).
+
+This matches flashrom's `ch341a_spi.c` (UIO `0xAB`, SPI stream `0xA8`, bit reversal), which is a
+good open reference for the details.
+
+## `CH34xStreamI2C(index, wlen, wbuf, rlen, rbuf)`
+
+Uses the I2C stream `0xAA` in 32-byte packets with sub-commands:
+
+| Sub-command | Meaning |
+|---|---|
+| `0x74` | START |
+| `0x80 \| n` | OUT n bytes |
+| `0xC0 \| n` | IN n bytes |
+| `0x75` | STOP |
+| `0x00` | END of packet |
+
+A read is: START, OUT (address+W, register), START, OUT (address+R), IN, STOP. Read data comes
+back on bulk IN. This matches the open-source `i2c-ch341-usb` drivers. ⚠ The exact packing
+(how ACK/NAK is handled on the last read byte) should be confirmed against a capture.
+
+HDZero Monitor: device `0x65`, `write_I2C(dev, reg, byte)` = START, OUT `CA reg byte`, STOP.
+Reads use the register addresses from `docs/ANALYSIS.md` section 3.
+
+## Verification plan (needs hardware)
+
+1. Capture the official tool (or the retired Linux fork in `_legacy/`) with
+   `usbmon` + Wireshark (`usb.idVendor == 0x1a86`) while doing VTX "detect" and a Monitor connect.
+2. Compare against the packets above, especially the `A1 6A …` mux packets, CS values and I2C
+   packing.
+3. Build a minimal libusb probe: send switch0/1/2, read JEDEC IDs `9F` from all three VTX chips,
+   and check they match the expected IDs (`0xEF4014` / `0x5E6014` / `0x856014`).
