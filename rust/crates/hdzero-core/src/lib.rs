@@ -1,5 +1,7 @@
 //! HDZero device logic on top of a CH341A.
 
+use std::time::Duration;
+
 use ch341::{Ch341, Error, Transport};
 
 /// Flash-chip mux behind the CH341 (`CH341SetOutput(0, 0x03, 0xFF00, X)` in upstream).
@@ -68,10 +70,21 @@ pub struct ProbeReport {
 
 /// Read the JEDEC ID behind each mux position and classify the device. Read-only.
 pub fn probe<T: Transport>(dev: &mut Ch341<T>) -> Result<ProbeReport, Error> {
+    probe_with_settle(dev, Duration::ZERO)
+}
+
+/// Like [`probe`], waiting `settle` after each mux switch before reading the ID.
+pub fn probe_with_settle<T: Transport>(
+    dev: &mut Ch341<T>,
+    settle: Duration,
+) -> Result<ProbeReport, Error> {
     dev.set_stream(STREAM_MODE)?;
     let mut ids = [0u32; 3];
     for (id, sel) in ids.iter_mut().zip(FlashSelect::CHIPS) {
         select_flash(dev, sel)?;
+        if !settle.is_zero() {
+            std::thread::sleep(settle);
+        }
         *id = dev.flash_read_jedec_id()?;
     }
     select_flash(dev, FlashSelect::Release)?;

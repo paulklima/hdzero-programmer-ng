@@ -43,17 +43,20 @@ needs nothing.
 
 ## Probe (read-only, safe)
 
-**Power first:** the device must run on its own power. The Monitor only shows up on USB
-(`1a86:5512`) when it is switched on. Use a USB **data** cable; charge-only cables show nothing in
-`lsusb`.
+Use a USB **data** cable; charge-only cables show nothing in `lsusb`.
 
-- **VTX:** programmer dongle → VTX
-- **Monitor:** USB-C directly; it has a built-in CH341 (verified)
+- **VTX:** programmer dongle → VTX via the supplied cable. The dongle is powered over USB and
+  (like goggle flashing over the 6-pin cable) powers the VTX, so **no battery** is needed. The
+  dongle has **two update sockets** for different VTX families; use the one that fits your VTX's
+  cable.
+- **Monitor:** USB-C directly; it has a built-in CH341 (verified). It only shows up on USB
+  (`1a86:5512`) when it is **switched on with its own power supply**.
 
 Then:
 
 ```bash
-./hdz probe          # add -v to print every USB packet
+./hdz probe              # add -v to print every USB packet
+./hdz probe --wait 10    # keep probing up to 10 s (like upstream's VTX polling)
 ```
 
 Expected for a VTX:
