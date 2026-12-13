@@ -20,6 +20,14 @@ pub const UIO_DIR: u8 = 0x40;
 pub const UIO_END: u8 = 0x20;
 
 pub const I2C_STM_SET: u8 = 0x60;
+/// I2C stream sub-commands (`0xAA …`).
+pub const I2C_STM_START: u8 = 0x74;
+pub const I2C_STM_STOP: u8 = 0x75;
+/// `0x80 | n`: send n bytes (no ACK status is returned for n > 0).
+pub const I2C_STM_OUT: u8 = 0x80;
+/// `0xC0 | n`: read n bytes, ACKing each; `0xC0` alone reads one byte and NAKs it.
+pub const I2C_STM_IN: u8 = 0xC0;
+pub const I2C_STM_END: u8 = 0x00;
 
 /// Maximum SPI payload per packet (packet minus the command byte).
 pub const SPI_MAX_CHUNK: usize = PACKET_LEN - 1;
@@ -78,6 +86,54 @@ pub fn spi_packet(chunk: &[u8]) -> Vec<u8> {
     p
 }
 
+/// Largest I2C transaction the single-packet builders accept. Enough for register access;
+/// longer transfers would need WCH's multi-packet splitting.
+pub const I2C_MAX_WRITE: usize = 24;
+pub const I2C_MAX_READ: usize = 16;
+
+/// I2C write as one stream packet: START, OUT (addr+W, data…), STOP.
+/// Packing as in WCH's `CH34xStreamI2C` (100 kHz mode, so no extra delay sub-commands).
+pub fn i2c_write_packet(addr7: u8, data: &[u8]) -> Vec<u8> {
+    assert!(data.len() <= I2C_MAX_WRITE, "I2C write too long");
+    let mut p = vec![
+        CMD_I2C_STREAM,
+        I2C_STM_START,
+        I2C_STM_OUT | (data.len() as u8 + 1),
+        addr7 << 1,
+    ];
+    p.extend_from_slice(data);
+    p.extend_from_slice(&[I2C_STM_STOP, I2C_STM_END]);
+    p
+}
+
+/// I2C write-then-read as one stream packet: START, OUT (addr+W, wdata…), repeated START,
+/// OUT addr+R, IN (rlen-1 with ACK), IN one byte with NAK, STOP. The device answers with exactly
+/// `rlen` bytes on bulk IN.
+pub fn i2c_read_packet(addr7: u8, wdata: &[u8], rlen: usize) -> Vec<u8> {
+    assert!(
+        !wdata.is_empty() && wdata.len() <= I2C_MAX_WRITE - 8,
+        "I2C register write too long"
+    );
+    assert!(
+        (1..=I2C_MAX_READ).contains(&rlen),
+        "I2C read length out of range"
+    );
+    let mut p = vec![
+        CMD_I2C_STREAM,
+        I2C_STM_START,
+        I2C_STM_OUT | (wdata.len() as u8 + 1),
+        addr7 << 1,
+    ];
+    p.extend_from_slice(wdata);
+    p.extend_from_slice(&[I2C_STM_START, I2C_STM_OUT | 1, (addr7 << 1) | 1]);
+    if rlen > 1 {
+        p.push(I2C_STM_IN | (rlen as u8 - 1));
+    }
+    p.extend_from_slice(&[I2C_STM_IN, I2C_STM_STOP, I2C_STM_END]);
+    debug_assert!(p.len() <= PACKET_LEN);
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +178,25 @@ mod tests {
         assert_eq!(
             spi_packet(&[0x9F, 0x00, 0x01]),
             vec![0xA8, 0xF9, 0x00, 0x80]
+        );
+    }
+
+    #[test]
+    fn i2c_packets_match_decoded_library() {
+        // CH341WriteI2C(0, 0x65, 0x13, 0x07): HDZero Monitor heartbeat.
+        assert_eq!(
+            i2c_write_packet(0x65, &[0x13, 0x07]),
+            vec![0xAA, 0x74, 0x83, 0xCA, 0x13, 0x07, 0x75, 0x00]
+        );
+        // CH341ReadI2C(0, 0x65, 0x22): one register byte.
+        assert_eq!(
+            i2c_read_packet(0x65, &[0x22], 1),
+            vec![0xAA, 0x74, 0x82, 0xCA, 0x22, 0x74, 0x81, 0xCB, 0xC0, 0x75, 0x00]
+        );
+        // Multi-byte read: ACK the first n-1 bytes, NAK the last.
+        assert_eq!(
+            i2c_read_packet(0x65, &[0x22], 7)[8..],
+            [0xC6, 0xC0, 0x75, 0x00]
         );
     }
 }
