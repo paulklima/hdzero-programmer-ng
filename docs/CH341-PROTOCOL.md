@@ -218,3 +218,11 @@ a FAT filesystem; the 132 bytes that differ from the release image (0x55E218–0
 0x550000 and 0x560000) are directory entries and data of files the Monitor writes at runtime
 (`…WS_Calibration.bin`, apparently DM5680 dashcam-SDK leftovers).
 
+## Monitor firmware write (verified on hardware, 2026-12-13)
+
+`hdz flash-monitor` v1.0.0 → v1.2.1 asset (the Monitor menu then shows 1.2.2; the firmware's own
+version is one ahead of the release tag). Dry run and write both found 17 blocks to rewrite
+(chip 0: 1, chip 1: 14, chip 2: 2 FAT blocks). Comparison read 68 s (8.3 MB), write + verify 27 s,
+total 96 s. FPGA version register `0xFF`: `0x1E` → `0x2C`. Monitor settings survived. The backup
+equals the official v1.0.0 file apart from the 132 runtime bytes on chip 2.
+
