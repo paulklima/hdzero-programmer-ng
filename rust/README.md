@@ -185,3 +185,19 @@ or 2..6, `--warn-voltage` 2.8..4.2, `--osd on|off`. `--hold N` keeps sending the
 - **`0xFFFFFF` or `0x000000` everywhere:** SPI is not working (CS, bit order, wiring or power).
   Run with `-v` and compare with a `usbmon` capture of the official tool.
 - **Different IDs per chip:** the mux selects, but not as upstream expects. Report the output.
+
+## License
+
+GPL-3.0-or-later, see [`LICENSE`](LICENSE).
+
+Dependency licenses (from `cargo metadata`, 2026-12-13):
+
+- **Permissive:** MIT and/or Apache-2.0, plus ISC, BSD-2/3-Clause, 0BSD, Zlib and Unlicense.
+- **Data:** Unicode-3.0 (ICU data, via the URL parser) and CDLA-Permissive-2.0 (the
+  `webpki-roots` CA list).
+- **LGPL:** `libusb1-sys` is labelled MIT, but with the `vendored` feature it compiles libusb's
+  C sources, which are **LGPL-2.1-or-later**. That is used only by the optional `rusb` backend.
+
+All of these can be combined with GPL-3.0. Release binaries should ship the dependency notices
+(to do before the first release).
+

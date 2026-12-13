@@ -15,3 +15,8 @@ Platform notes:
 
 Details and constraints (firmware download CORS, background-tab timer throttling for the Monitor
 heartbeat): [`docs/ANALYSIS.md`](../docs/ANALYSIS.md), section 9.
+
+## License
+
+GPL-3.0-or-later, like the Rust code (see [`../rust/LICENSE`](../rust/LICENSE)).
+
