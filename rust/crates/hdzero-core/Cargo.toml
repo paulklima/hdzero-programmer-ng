@@ -9,3 +9,6 @@ repository.workspace = true
 
 [dependencies]
 ch341 = { path = "../ch341", default-features = false }
+crc32fast = "1"
+miniz_oxide = "0.8"
+thiserror.workspace = true

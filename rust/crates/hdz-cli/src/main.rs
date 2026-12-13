@@ -11,6 +11,7 @@ use ch341::{usb::UsbTransport, Ch341};
 use clap::{Args, Parser, Subcommand};
 use hdzero_core::monitor::{self, Field, Monitor, Settings};
 use hdzero_core::{flash, flash_name, select_flash, Detected, FlashSelect, ProbeReport};
+use hdzero_core::{vtx, zipfile};
 use runlog::{errln, out};
 
 type Dev = Ch341<UsbTransport>;
@@ -76,6 +77,32 @@ enum Cmd {
         /// Overwrite existing output files
         #[arg(long)]
         force: bool,
+    },
+    /// Write VTX firmware (dry run unless --write). Backs up the whole chip first.
+    FlashVtx {
+        /// Release .zip (e.g. hdzero_whoop.zip), a raw HDZERO_TX.bin, or an earlier
+        /// `hdz dump` / backup of this VTX (restores it exactly)
+        file: PathBuf,
+
+        /// VTX target, e.g. whoop, hdzero_race_v3, 0x54 (default: the ID already on the VTX)
+        #[arg(long)]
+        target: Option<String>,
+
+        /// Really write. Without it, only show what would happen.
+        #[arg(long)]
+        write: bool,
+
+        /// Allow a different target than the one on the VTX, an unrecognised firmware file,
+        /// or rewriting identical firmware
+        #[arg(long)]
+        force: bool,
+
+        /// Directory for the automatic backup
+        #[arg(short, long, default_value = DEFAULT_OUT)]
+        out: PathBuf,
+
+        #[command(flatten)]
+        probe: ProbeArgs,
     },
     /// Monitor settings over I2C: without options read them; with options change only those
     Monitor {
@@ -180,6 +207,7 @@ impl Cmd {
             Cmd::Probe { .. } => "probe",
             Cmd::Dump { .. } => "dump",
             Cmd::Monitor { .. } => "monitor",
+            Cmd::FlashVtx { .. } => "flash-vtx",
         }
     }
 }
@@ -290,6 +318,25 @@ fn main() -> ExitCode {
                 chips: chip,
                 verify,
                 force,
+            },
+            &mut timings,
+        ),
+        Cmd::FlashVtx {
+            file,
+            target,
+            write,
+            force,
+            out,
+            probe,
+        } => flash_vtx_cmd(
+            cli.verbose,
+            &probe,
+            FlashVtxOpts {
+                file,
+                target,
+                write,
+                force,
+                out,
             },
             &mut timings,
         ),
@@ -618,6 +665,288 @@ fn dump_cmd(
 }
 
 /// Read with a live progress line on the console (the log only gets the timing line).
+struct FlashVtxOpts {
+    file: PathBuf,
+    target: Option<String>,
+    write: bool,
+    force: bool,
+    out: PathBuf,
+}
+
+/// What the input file turned out to be.
+enum VtxInput {
+    /// Firmware only (from a zip or a raw .bin); the target ID is added separately.
+    Firmware(Vec<u8>),
+    /// A flash dump: block 0 + ID sector are restored as they are.
+    Dump(Vec<u8>),
+}
+
+fn load_vtx_input(path: &std::path::Path) -> anyhow::Result<VtxInput> {
+    let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if zipfile::is_zip(&data) {
+        let fw = zipfile::extract(&data, vtx::ZIP_ENTRY)
+            .with_context(|| format!("extracting {} from {}", vtx::ZIP_ENTRY, path.display()))?;
+        out!(
+            "file: {} (zip) -> {} {} bytes, CRC32 {:08X}",
+            path.display(),
+            vtx::ZIP_ENTRY,
+            fw.len(),
+            crc32fast::hash(&fw)
+        );
+        vtx::check_size(&fw)?;
+        Ok(VtxInput::Firmware(fw))
+    } else if data.len() < vtx::FW_MAX {
+        out!(
+            "file: {} (raw firmware) {} bytes, CRC32 {:08X}",
+            path.display(),
+            data.len(),
+            crc32fast::hash(&data)
+        );
+        vtx::check_size(&data)?;
+        Ok(VtxInput::Firmware(data))
+    } else if data.len() < vtx::REGION_LEN && data.len() == vtx::FW_MAX {
+        // `hdz dump --length 64k`: the firmware block, erased tail included.
+        let fw = data[..vtx::firmware_len(&data)].to_vec();
+        out!(
+            "file: {} (64 KiB firmware dump) -> firmware {} bytes, CRC32 {:08X}",
+            path.display(),
+            fw.len(),
+            crc32fast::hash(&fw)
+        );
+        vtx::check_size(&fw)?;
+        Ok(VtxInput::Firmware(fw))
+    } else if data.len() >= vtx::REGION_LEN {
+        let region = data[..vtx::REGION_LEN].to_vec();
+        let n = vtx::firmware_len(&region);
+        out!(
+            "file: {} (flash dump, {}) -> firmware {} bytes, CRC32 {:08X}, target ID 0x{:02X}",
+            path.display(),
+            human(data.len()),
+            n,
+            crc32fast::hash(&region[..n]),
+            region[vtx::TARGET_ID_ADDR]
+        );
+        Ok(VtxInput::Dump(region))
+    } else {
+        bail!(
+            "{}: {} bytes is neither firmware (<= 64 KiB) nor a flash dump (>= {} bytes)",
+            path.display(),
+            data.len(),
+            vtx::REGION_LEN
+        );
+    }
+}
+
+fn target_label(id: u8) -> String {
+    match vtx::target_by_id(id) {
+        Some(t) => format!("0x{id:02X} ({})", t.name),
+        None if id == 0xFF => "0xFF (none, e.g. flashed from goggles)".into(),
+        None => format!("0x{id:02X} (unknown)"),
+    }
+}
+
+fn target_list() -> String {
+    vtx::TARGETS
+        .iter()
+        .map(|t| t.name.trim_start_matches("hdzero_"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn flash_vtx_cmd(
+    verbose: bool,
+    args: &ProbeArgs,
+    opts: FlashVtxOpts,
+    timings: &mut Timings,
+) -> anyhow::Result<ExitCode> {
+    // Everything that can be checked without hardware first.
+    let input = load_vtx_input(&opts.file)?;
+    let requested = match &opts.target {
+        Some(t) => Some(vtx::parse_target(t).with_context(|| {
+            format!(
+                "unknown target '{t}'; known: {}, or a hex ID like 0x54",
+                target_list()
+            )
+        })?),
+        None => None,
+    };
+    let fw: &[u8] = match &input {
+        VtxInput::Firmware(fw) => fw,
+        VtxInput::Dump(region) => &region[..vtx::firmware_len(region)],
+    };
+    if !vtx::looks_like_vtx_firmware(fw) {
+        if !opts.force {
+            bail!(
+                "this doesn't look like HDZero VTX firmware (starts with {:02X?}); \
+                 use --force if you are sure",
+                &fw[..fw.len().min(4)]
+            );
+        }
+        errln!("warning: unrecognised firmware header, continuing because of --force");
+    }
+
+    let mut dev = timings.time("open CH341", None, || open(verbose))?;
+    let report = timings.time("probe", None, || detect(&mut dev, args))?;
+    print_report(&report);
+    let Detected::Vtx { flash_id } = report.detected else {
+        bail!("no HDZero VTX detected");
+    };
+    dev.set_trace(false);
+    let capacity = flash::capacity_from_jedec(flash_id).context("unknown flash size")?;
+
+    select_flash(&mut dev, FlashSelect::Chip0)?;
+    let current = timings.time("read current", Some(vtx::REGION_LEN), || {
+        read_with_progress(&mut dev, "reading current firmware", vtx::REGION_LEN)
+    })?;
+    let cur_len = vtx::firmware_len(&current);
+    let cur_id = current[vtx::TARGET_ID_ADDR];
+    out!(
+        "VTX now: firmware {} bytes, CRC32 {:08X}, target ID {}",
+        cur_len,
+        crc32fast::hash(&current[..cur_len]),
+        target_label(cur_id)
+    );
+
+    // Which target ID to write.
+    let target_id = match (&requested, &input) {
+        (Some(t), _) => t.id,
+        (None, VtxInput::Dump(region)) => region[vtx::TARGET_ID_ADDR],
+        (None, VtxInput::Firmware(_)) => match vtx::target_by_id(cur_id) {
+            Some(t) => t.id,
+            None => bail!(
+                "the VTX has no known target ID ({}), so pass --target. Known: {}",
+                target_label(cur_id),
+                target_list()
+            ),
+        },
+    };
+    if vtx::target_by_id(cur_id).is_some() && target_id != cur_id {
+        if !opts.force {
+            bail!(
+                "the VTX says it is {}, but you are writing {}. Wrong firmware for the hardware \
+                 won't work; use --force only if you know the VTX ID byte is wrong",
+                target_label(cur_id),
+                target_label(target_id)
+            );
+        }
+        errln!(
+            "warning: changing target {} -> {} (--force)",
+            target_label(cur_id),
+            target_label(target_id)
+        );
+    }
+
+    let image = match &input {
+        VtxInput::Firmware(fw) => vtx::build_image(fw, target_id)?,
+        VtxInput::Dump(region) => {
+            let mut img = region.clone();
+            img[vtx::TARGET_ID_ADDR] = target_id;
+            img
+        }
+    };
+    let new_len = vtx::firmware_len(&image);
+    out!(
+        "plan: erase 0x000000-0x00FFFF and 0x010000-0x010FFF, write firmware ({} bytes, \
+         CRC32 {:08X}) and target ID {}, then read back and compare",
+        new_len,
+        crc32fast::hash(&image[..new_len]),
+        target_label(target_id)
+    );
+    if image == current && !opts.force {
+        out!("the VTX already has exactly this firmware and target ID; nothing to do");
+        select_flash(&mut dev, FlashSelect::Release)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !opts.write {
+        out!("dry run: nothing was written. Add --write to flash.");
+        select_flash(&mut dev, FlashSelect::Release)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Full backup before touching anything; also a cross-check that reads are reliable.
+    runlog::ensure_dir(&opts.out).with_context(|| format!("creating {}", opts.out.display()))?;
+    let (y, mo, d, h, mi, s) = runlog::utc_now();
+    let backup_path = opts.out.join(format!(
+        "vtx-backup-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}-{flash_id:06X}.bin"
+    ));
+    let backup = timings.time("backup", Some(capacity), || {
+        read_with_progress(&mut dev, "backup", capacity)
+    })?;
+    if backup[..vtx::REGION_LEN] != current[..] {
+        bail!("two reads of the same flash differ; not writing (check cable / socket)");
+    }
+    fs::write(&backup_path, &backup)
+        .with_context(|| format!("writing {}", backup_path.display()))?;
+    runlog::give_to_sudo_user(&backup_path);
+    out!(
+        "backup: {} (CRC32 {:08X})",
+        backup_path.display(),
+        crc32fast::hash(&backup)
+    );
+
+    out!("writing; do not unplug the VTX ...");
+    let mut printer = PhasePrinter::default();
+    let result = timings.time("write + verify", Some(vtx::REGION_LEN), || {
+        let r = vtx::write_image(&mut dev, &image, |p, done, total| {
+            printer.update(p, done, total)
+        });
+        eprintln!(); // end the progress line before the timing line
+        Ok(r?)
+    });
+    if let Err(e) = result {
+        errln!(
+            "FAILED: {e:#}\nThe VTX is not bricked: it can always be flashed again. Retry, or \
+             restore the backup with:\n  hdz flash-vtx {} --write",
+            backup_path.display()
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+    out!(
+        "done: VTX firmware written and verified. Target ID: {}",
+        target_label(target_id)
+    );
+    out!(
+        "restore the old firmware with: hdz flash-vtx {} --write",
+        backup_path.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Console-only progress line for the write phases.
+#[derive(Default)]
+struct PhasePrinter {
+    last: Option<(vtx::Phase, Instant)>,
+}
+
+impl PhasePrinter {
+    fn update(&mut self, phase: vtx::Phase, done: usize, total: usize) {
+        let now = Instant::now();
+        let due = match self.last {
+            Some((p, t)) => {
+                p != phase || done == total || t.elapsed() >= Duration::from_millis(200)
+            }
+            None => true,
+        };
+        if !due {
+            return;
+        }
+        if matches!(self.last, Some((p, _)) if p != phase) {
+            eprintln!();
+        }
+        self.last = Some((phase, now));
+        let name = match phase {
+            vtx::Phase::Erase => "erase",
+            vtx::Phase::Program => "program",
+            vtx::Phase::Verify => "verify",
+        };
+        eprint!(
+            "\r{name}: {:5.1}%   ",
+            done as f64 * 100.0 / total.max(1) as f64
+        );
+        let _ = std::io::stderr().flush();
+    }
+}
+
 fn read_with_progress(dev: &mut Dev, label: &str, len: usize) -> anyhow::Result<Vec<u8>> {
     let mut data = vec![0u8; len];
     let start = Instant::now();

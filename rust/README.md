@@ -91,6 +91,32 @@ Speed: SPI data goes out in batches of 32 packets per USB write, with replies re
 WCH's driver does). Each 31-byte reply is still its own USB transfer, so expect roughly tens of
 KiB/s to a few hundred. A 16 MiB Monitor chip takes minutes.
 
+## Flash VTX firmware
+
+```sh
+sudo ./rust/target/docker/release/hdz flash-vtx hdzero_whoop.zip --target whoop          # dry run
+sudo ./rust/target/docker/release/hdz flash-vtx hdzero_whoop.zip --target whoop --write  # flash
+```
+
+- **Input:** a release zip from [hd-zero/hdzero-vtx](https://github.com/hd-zero/hdzero-vtx/releases)
+  (the zip name is the target), a raw `HDZERO_TX.bin`, a 64 KiB firmware dump, or a full
+  `hdz dump` / backup file (restores block 0 and the ID sector exactly as they were).
+- **Dry run by default:** shows the firmware on the VTX, its target ID and the plan. `--write`
+  actually flashes.
+- **Target ID** (byte at `0x10000`): taken from the VTX if it has a known one, otherwise
+  `--target` is required (VTXs flashed from goggles have `0xFF`). Writing a different target than
+  the VTX reports needs `--force`. Targets: whoop, whoop_lite, race_v1, race_v2, race_v3,
+  freestyle_v1, freestyle_v2, foxeer_vtx, eco, aio5, aio15, or a raw ID like `0x54`.
+- **Safety:** before writing, the whole chip is backed up to `hdz-dumps/vtx-backup-*.bin`, and
+  the backup read must match the first read. The status register must show no write protection,
+  each write-enable is checked, busy-waits time out, and the whole erased region is read back and
+  compared byte for byte (upstream compares byte sums of the pages only).
+- **Same erase as upstream:** 64 KiB block at 0 and the 4 KiB sector at `0x10000`; nothing else on
+  the chip is touched.
+- The header check (`04 00 9A|9E 04`) catches random files, but not Monitor (DM5680) images, which
+  share the format. Pick the right file.
+- A failed write does not brick the VTX: flash it again or restore the backup.
+
 ## Monitor settings (I2C)
 
 The Monitor must be powered by its own supply. Without options, `hdz monitor` only reads:
