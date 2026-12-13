@@ -119,6 +119,28 @@ sudo ./rust/target/docker/release/hdz flash-vtx hdzero_whoop.zip --target whoop 
   share the format. Pick the right file.
 - A failed write does not brick the VTX: flash it again or restore the backup.
 
+## Flash Monitor firmware
+
+```sh
+curl -L -o hdz-dumps/HDZero_Monitor.bin https://github.com/hd-zero/monitor/releases/download/v1.2.1/HDZero_Monitor.bin
+sudo ./rust/target/docker/release/hdz flash-monitor hdz-dumps/HDZero_Monitor.bin           # dry run
+sudo ./rust/target/docker/release/hdz flash-monitor hdz-dumps/HDZero_Monitor.bin --write   # flash
+```
+
+The Monitor needs its own power supply. The file holds three images (DM5680 → chip 0, FPGA →
+chip 1, 8339 → chip 2). `hdz` reads the region each image covers (about 8.3 MB, roughly 70 s at
+the CH341's 120 KiB/s), compares it per 64 KiB block and rewrites only the blocks that differ;
+each rewritten block is read back and compared. Upstream rewrites all ~127 blocks and doesn't
+verify. `--all-blocks` rewrites everything anyway.
+
+Before writing, the regions read are saved as `hdz-dumps/monitor-backup-*.bin` in the same file
+format, so `hdz flash-monitor <backup> --write` restores them. (If a new image is larger than the
+old one, blocks beyond the old image are not reset by a restore.)
+
+Note: chip 2 holds a FAT filesystem in which the Monitor keeps a few files it writes at runtime
+(e.g. `…Calibration.bin`). The release image has them blank, so those 1–2 blocks always differ
+and get reset by an update, exactly as with upstream; the Monitor recreates them.
+
 ## Monitor settings (I2C)
 
 The Monitor must be powered by its own supply. Without options, `hdz monitor` only reads:
