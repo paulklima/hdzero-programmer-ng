@@ -225,7 +225,8 @@ the run log in `hdz-dumps/logs/` (local, not in git) it comes from. Estimates ar
 | Monitor update v1.0.0 → v1.2.1 (17 blocks) | 26.7 s write + verify | same log (1.4 + 22.1 + 3.2 s) |
 | Monitor `--rewrite` (all ~127 blocks) | about 3.4 min | **estimate**: 127 × 64 KiB at 40 KiB/s |
 | Monitor settings readback after a write | 2.6 s | `2026-12-13T13-29-26Z-monitor.log` |
-| Ctrl-C to stop, outside a write | about 0.1 s | `2026-12-13T19-08-05Z-dump.log`, `2026-12-13T19-08-37Z-flash-vtx.log` |
+| Ctrl-C to stop, outside a write | 0.08–0.23 s measured; at most about 0.5 s (one 64 KiB read chunk) | `2026-12-13T19-08-05Z-dump.log`, `2026-12-13T19-08-37Z-flash-vtx.log` |
+| Monitor write + verify per chip | logged as `time: chip N write+verify` (since 2026-12-13 evening; older logs: per-chip timing entries) | flash-monitor logs |
 | glibc needed by the Linux release build | 2.34 | `objdump -T` on the Docker build, 2026-12-13 |
 
 ## Read speed is limited by the CH341A itself (measured 2026-12-13)

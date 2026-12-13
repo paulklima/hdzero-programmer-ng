@@ -1523,8 +1523,21 @@ fn flash_monitor_cmd(
     );
     let start = Instant::now();
     let mut last: Option<(usize, Instant)> = None;
+    let mut chip_start: Option<(usize, Instant)> = None;
     let result = timings.time("write + verify", Some(total * flash::BLOCK_SIZE), || {
         let r = monitor_fw::write_update(&mut dev, &writes, |chip, d, t| {
+            // Per-chip timing line in the log (keeps the measured write rate re-measurable).
+            if chip_start.is_none_or(|(c, _)| c != chip) {
+                chip_start = Some((chip, Instant::now()));
+            }
+            if d == t {
+                if let Some((_, at)) = chip_start {
+                    runlog::write_line(&format!(
+                        "time: chip {chip} write+verify: {}",
+                        fmt_duration(at.elapsed().as_secs_f64(), Some(t))
+                    ));
+                }
+            }
             let due = match last {
                 Some((c, at)) => c != chip || d == t || at.elapsed() >= Duration::from_millis(250),
                 None => true,

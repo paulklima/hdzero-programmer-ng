@@ -118,8 +118,9 @@ pub fn wanted_region(image: &[u8]) -> Vec<u8> {
     r
 }
 
-/// Rewrite the given blocks of one Monitor flash chip, then release the mux.
-pub fn write_chip<T: Transport>(
+/// Rewrite the given blocks of one Monitor flash chip, then release the mux. Crate-private:
+/// callers go through [`write_update`], which checks every chip before the first erase.
+pub(crate) fn write_chip<T: Transport>(
     dev: &mut Ch341<T>,
     chip: FlashSelect,
     jedec: u32,
@@ -149,7 +150,7 @@ pub fn write_chip<T: Transport>(
 /// Check that one chip may be written: a known part (`WRITABLE_FLASH_IDS`) without write
 /// protection (select, check, release). Run this for every chip of an update *before* the first
 /// erase, so an unknown or protected chip 2 doesn't leave chips 0 and 1 updated and chip 2 old.
-pub fn check_chip_unprotected<T: Transport>(
+pub(crate) fn check_chip_unprotected<T: Transport>(
     dev: &mut Ch341<T>,
     chip: FlashSelect,
     jedec: u32,
@@ -204,6 +205,17 @@ pub fn preflight<T: Transport>(dev: &mut Ch341<T>, writes: &[ChipWrite]) -> Resu
             return Err(err(FlashError::TooLarge {
                 need: w.wanted.len(),
                 capacity,
+            }));
+        }
+        // Every block must lie inside the image (else rewrite_blocks would panic mid-update).
+        if let Some(&b) = w
+            .blocks
+            .iter()
+            .find(|&&b| (b + 1) * BLOCK_SIZE > w.wanted.len())
+        {
+            return Err(err(FlashError::TooLarge {
+                need: (b + 1) * BLOCK_SIZE,
+                capacity: w.wanted.len(),
             }));
         }
         check_chip_unprotected(dev, w.chip, w.jedec).map_err(err)?;
@@ -355,7 +367,9 @@ mod tests {
             let writes_seen = sim
                 .log
                 .iter()
-                .filter(|l| l.starts_with("erase") || l.starts_with("program"))
+                .filter(|l| {
+                    l.starts_with("erase") || l.starts_with("program") || l.contains("without WEL")
+                })
                 .count();
             match refused {
                 None => {
@@ -367,30 +381,62 @@ mod tests {
                     assert_eq!(writes_seen, 0, "{ids:06X?}: {:?}", sim.log);
                 }
             }
-            // Released, or never selected (refused before any USB traffic).
-            assert!(
-                matches!(sim.mux, None | Some(0xC2)),
-                "{ids:06X?}: {:?}",
-                sim.mux
-            );
+            if refused.is_none() {
+                assert_eq!(sim.mux, Some(0xC2), "{ids:06X?}");
+            } else {
+                // Released, or never selected (refused before any USB traffic).
+                assert!(
+                    matches!(sim.mux, None | Some(0xC2)),
+                    "{ids:06X?}: {:?}",
+                    sim.mux
+                );
+            }
         }
     }
 
+    /// Only chip 2 (mux C8) is protected: chips 0 and 1 are fine, so a check-then-write per chip
+    /// would erase chip 0 first. write_update must refuse with zero erases.
     #[test]
-    fn protected_chip_is_refused_before_any_erase() {
+    fn protected_chip_2_is_refused_before_chip_0_is_erased() {
         let region = vec![0x5Au8; BLOCK_SIZE];
         let mut sim = SimFlash::new(16 << 20, 0xEF4018);
-        sim.status = 0x1C; // BP bits: the (shared) sim chip is protected for every position
+        sim.protected_when_mux = Some((0xC8, 0x1C));
         let mut dev = Ch341::new(sim);
-        let writes = [ChipWrite {
-            chip: FlashSelect::Chip1,
-            jedec: 0xEF4018,
-            wanted: &region,
-            blocks: &[0],
-        }];
+        let blocks = [0usize];
+        let writes: Vec<ChipWrite> = (0..3)
+            .map(|i| ChipWrite {
+                chip: FlashSelect::CHIPS[i],
+                jedec: [0xEF4014, 0xEF4018, 0xEF4018][i],
+                wanted: &region,
+                blocks: &blocks,
+            })
+            .collect();
         let err = write_update(&mut dev, &writes, |_, _, _| {}).unwrap_err();
+        assert_eq!(err.index, 2, "{err}");
         assert!(matches!(err.error, FlashError::Protected(_)), "{err}");
-        assert!(!dev.into_inner().log.iter().any(|l| l.starts_with("erase")));
+        let sim = dev.into_inner();
+        assert!(
+            !sim.log
+                .iter()
+                .any(|l| l.starts_with("erase") || l.starts_with("program")),
+            "{:?}",
+            sim.log
+        );
+        assert_eq!(sim.mux, Some(0xC2));
+    }
+
+    #[test]
+    fn blocks_outside_the_image_are_refused_in_preflight() {
+        let region = vec![0x5Au8; BLOCK_SIZE];
+        let mut dev = Ch341::new(SimFlash::new(1 << 20, 0xEF4014));
+        let writes = [ChipWrite {
+            chip: FlashSelect::Chip0,
+            jedec: 0xEF4014,
+            wanted: &region,
+            blocks: &[1],
+        }];
+        let err = preflight(&mut dev, &writes).unwrap_err();
+        assert!(matches!(err.error, FlashError::TooLarge { .. }), "{err}");
     }
 
     #[test]

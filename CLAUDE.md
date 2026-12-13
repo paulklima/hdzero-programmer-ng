@@ -81,10 +81,11 @@ one was broken.
    come from the "Measured values" table in `docs/CH341-PROTOCOL.md` (each with its log file),
    always with the worst case (e.g. `--rewrite`), never from memory or a single typical run.
 7. **CI parity.** `make check` passes, and new targets or features are added to the CI matrix.
-8. **Every refusal happens before the first erase.** Write preconditions live in one place
-   (`monitor_fw::preflight`; `vtx::write_image` checks before erasing), are called by the dry
-   run too, and are tested by asserting *zero* erase/program operations when any chip is
-   refused. *(Round 2 N4 and round 3 M1: the same ordering bug for two different checks.)*
+8. **Every refusal happens before the first erase.** The authoritative write preconditions
+   live in `monitor_fw::preflight` (run by `write_update` before its first erase) and in
+   `vtx::write_image` (before its erase); earlier copies in the CLI (e.g. for the dry run) are
+   allowed. Tests assert *zero* erase/program operations when any chip is refused, with a sim
+   that can refuse a later chip only (`SimFlash::protected_when_mux`). *(Round 2 N4 and round 3 M1: the same ordering bug for two different checks.)*
 9. **Fix the pattern, not the instance.** When fixing a review finding, grep for the same
    pattern elsewhere and list the places checked in the commit message.
 
