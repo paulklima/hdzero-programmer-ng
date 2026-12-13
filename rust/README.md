@@ -1,32 +1,44 @@
 # Rust tool
 
 Native reimplementation of the HDZero Programmer as a single binary, `hdz`. It talks to the CH341A
-directly over USB (libusb), with **no WCH kernel module or vendor library**.
+directly over USB (pure-Rust `nusb` by default, libusb optional), with **no WCH kernel module or
+vendor library**.
 
-**Status:** first milestone, a read-only `probe`. **Verified on hardware (2026-12-13):** the
-decoded mux, chip-select and SPI work against an HDZero Monitor, with no WCH driver. The protocol is in [`docs/CH341-PROTOCOL.md`](../docs/CH341-PROTOCOL.md).
+**Status (2026-12-13):** VTX and Monitor work end to end: `probe`, `dump`, `flash-vtx`,
+`flash-monitor`, `monitor` (I2C settings) and `releases` (official firmware download). All of them
+were verified on hardware (a whoop VTX flashed to v1.7.0, a Monitor from v1.0.0 to v1.2.1). Not
+done yet: Event VRX, Radio, GUI, web. The protocol is in
+[`docs/CH341-PROTOCOL.md`](../docs/CH341-PROTOCOL.md).
 
 ## Workspace
 
 | Crate | Purpose |
 |---|---|
-| `crates/ch341` | CH341A protocol (SetOutput mux, SPI with CS, SetStream) over a `Transport` trait; native backend `usb` (rusb/libusb, vendored) |
-| `crates/hdzero-core` | HDZero logic: flash mux, known flash IDs, `probe` (later: flash/verify, Monitor, Event VRX, Radio) |
-| `crates/hdz-cli` | the `hdz` binary |
+| `crates/ch341` | CH341A protocol (SetOutput mux, SPI with CS, I2C) over a `Transport` trait; backends `usb_nusb` (default) and `usb` (rusb/libusb, vendored) |
+| `crates/hdzero-core` | HDZero logic: mux, flash IDs, `probe`, SPI-flash read/erase/program/verify with protection checks, VTX images and targets, Monitor firmware and I2C settings, zip reader. No I/O besides the `Transport`; builds for wasm32 |
+| `crates/hdz-cli` | the `hdz` binary (CLI, run logs, release downloads, file handling) |
 
 Planned: `hdzero-gui` (egui) and a WebUSB `Transport` for the [web flasher](../web/).
 
-Design rule: one thread owns the USB handle; frontends send it commands. That makes concurrent
-device access, the main instability in the Python tool, impossible.
+Design rule: exactly one owner of the USB handle (today the single-threaded CLI; in a GUI, one
+worker thread that frontends send commands to). That makes concurrent device access, the main
+instability in the Python tool, impossible.
 
 ## Get the binary
 
-- **Without a Rust toolchain:** every push builds Linux, Windows and macOS binaries. Download
-  `hdz-<os>` from the run's *Artifacts* in the repo's Actions tab ("Rust" workflow).
+- **Releases:** `rs-v*` tags produce a (draft) GitHub release with archives for Linux x86_64 and
+  aarch64, Windows x86_64 and macOS arm64/x86_64, plus `SHA256SUMS`. Each archive holds `hdz`,
+  `LICENSE` and `THIRD-PARTY-LICENSES`. None is published yet.
+- **Without a Rust toolchain:** every push builds the same archives. Download `hdz-<target>`
+  from the run's *Artifacts* in the repo's Actions tab ("Rust" workflow). GitHub wraps artifacts
+  in a zip; the tar.gz inside keeps the executable bit (else `chmod +x hdz`).
+  - Linux binaries are built on Debian 12 and need glibc 2.36 or newer (CI checks this).
+  - macOS: the binary is not signed; clear the quarantine flag with
+    `xattr -d com.apple.quarantine hdz`.
 - **Build in a Docker container** (only Docker needed; runs at `nice 10`), from the repo root:
   ```bash
   make build      # → rust/target/docker/release/hdz
-  make check      # fmt check + clippy + tests, same as CI
+  make check      # fmt check + clippy -D warnings + tests (--locked), same as CI
   make help       # all targets; NICE=n changes the priority
   ```
 - **Build natively:** `cd rust && cargo build --release -p hdz-cli` (needs Rust and a C compiler,
@@ -68,7 +80,12 @@ flash 2: 0xEF4014  Winbond W25Q80 (8 Mbit)
 result: HDZero VTX (all three chips report 0xEF4014)
 ```
 
-Exit code: 0 = known device, 2 = no known device, 1 = error.
+Exit codes (all commands): 0 = success, 1 = error, 2 = invalid command line (clap), 3 = `probe`
+found no known device. With `--wait`, opening the adapter is retried too, so you can start `hdz`
+before plugging it in.
+
+Probe options: `--wait SECONDS`, and `--settle-ms MS` (default 20), the delay after each mux
+switch before the JEDEC ID is read.
 
 ## Dump (read-only backup)
 
@@ -84,14 +101,19 @@ per operation (open, probe, each read/verify, file write, with KiB/s). Use `--lo
 the location, or `--no-log` to switch it off.
 
 Files are named `hdzero-<vtx|monitor>-chip<N>-<JEDEC>.bin`, and the CRC32 is printed. Existing
-files are never overwritten without `--force`. When run via `sudo`, the files are handed back to
-the calling user.
+files are never overwritten without `--force`.
+
+**Files under `sudo`:** created files and directories are handed back to the calling user. Files
+are always created new (an existing file or symlink is replaced as a directory entry, never written
+through), and `hdz` refuses output directories owned by anyone other than you or root. Run logs
+never overwrite each other (`-2`, `-3`, ... suffix).
 
 Speed: about **120 KiB/s**, set by the CH341A's ~1 MHz SPI clock (measured; queueing more
 USB reads doesn't help). 1 MiB takes 8.6 s, a 16 MiB Monitor chip 2 min 17 s.
 
 USB backend: `nusb` (pure Rust, default) or `--backend rusb` (libusb). Both give identical data
-and speed.
+and speed. `--usb-queue N` sets how many USB reads nusb keeps queued (default 32; makes no
+measurable difference).
 
 ## Official firmware (download)
 
@@ -103,7 +125,8 @@ and speed.
 Both flash commands accept `--version <tag>` or `--version latest` instead of a file; `latest` is
 the newest non-pre-release. Downloads come from the GitHub releases of `hd-zero/hdzero-vtx` and
 `hd-zero/monitor`, are checked against GitHub's published SHA-256 when there is one (Monitor yes,
-older VTX zips no; those are still CRC-checked by the zip reader), and are cached in
+most VTX zips no, which `hdz` says; those are still size- and CRC-checked by the zip reader),
+and are cached in
 `hdz-dumps/firmware/<repo>/<tag>/`. For the VTX, the target comes from `--target` or from the ID
 byte on the VTX. Without a GitHub login the API allows 60 requests per hour.
 
@@ -121,17 +144,22 @@ sudo ./rust/target/docker/release/hdz flash-vtx hdzero_whoop.zip --target whoop 
 - **Dry run by default:** shows the firmware on the VTX, its target ID and the plan. `--write`
   actually flashes.
 - **Target ID** (byte at `0x10000`): taken from the VTX if it has a known one, otherwise
-  `--target` is required (VTXs flashed from goggles have `0xFF`). Writing a different target than
-  the VTX reports needs `--force`. Targets: whoop, whoop_lite, race_v1, race_v2, race_v3,
+  `--target` is required (VTXs flashed from goggles have `0xFF`). A VTX with `0xFF` may get any
+  target; any other ID (known or not) is only changed with `--allow-target-change`. Targets: whoop, whoop_lite, race_v1, race_v2, race_v3,
   freestyle_v1, freestyle_v2, foxeer_vtx, eco, aio5, aio15, or a raw ID like `0x54`.
+- **Other flags:** `--allow-unknown-file` accepts a file without the VTX firmware header;
+  `--rewrite` writes even if the VTX already has exactly this image.
+- **Accepted dumps:** only `hdz` VTX dumps and backups (68 KiB region or the full 1 MiB); files
+  named `hdzero-monitor-*` or `monitor-backup-*` are refused.
 - **Safety:** before writing, the whole chip is backed up to `hdz-dumps/vtx-backup-*.bin`, and
-  the backup read must match the first read. The status register must show no write protection,
+  the backup read must match the first read. The status registers must show no write protection
+  (block protect bits, complement bit, and on the W25Q128 the WPS bit),
   each write-enable is checked, busy-waits time out, and the whole erased region is read back and
   compared byte for byte (upstream compares byte sums of the pages only).
 - **Same erase as upstream:** 64 KiB block at 0 and the 4 KiB sector at `0x10000`; nothing else on
   the chip is touched.
-- The header check (`04 00 9A|9E 04`) catches random files, but not Monitor (DM5680) images, which
-  share the format. Pick the right file.
+- The header check (`04 00 9A|9E 04`) catches random files, but not a raw Monitor DM5680 image,
+  which shares the format. Pick the right file.
 - A failed write does not brick the VTX: flash it again or restore the backup.
 
 ## Flash Monitor firmware
@@ -146,10 +174,11 @@ The Monitor needs its own power supply. The file holds three images (DM5680 → 
 chip 1, 8339 → chip 2). `hdz` reads the region each image covers (about 8.3 MB, roughly 70 s at
 the CH341's 120 KiB/s), compares it per 64 KiB block and rewrites only the blocks that differ;
 each rewritten block is read back and compared. Upstream rewrites all ~127 blocks and doesn't
-verify. `--all-blocks` rewrites everything anyway.
+verify. `--rewrite` (old name `--all-blocks`) rewrites everything anyway.
 
-Before writing, the regions read are saved as `hdz-dumps/monitor-backup-*.bin` in the same file
-format, so `hdz flash-monitor <backup> --write` restores them. (If a new image is larger than the
+Before writing, every block that will be rewritten is read a second time and must match, and the
+regions read are saved as `hdz-dumps/monitor-backup-*.bin` in the same file format (checked to
+parse back identically), so `hdz flash-monitor <backup> --write` restores them. (If a new image is larger than the
 old one, blocks beyond the old image are not reset by a restore.)
 
 Note: chip 2 holds a FAT filesystem in which the Monitor keeps a few files it writes at runtime
@@ -198,6 +227,6 @@ Dependency licenses (from `cargo metadata`, 2026-12-13):
 - **LGPL:** `libusb1-sys` is labelled MIT, but with the `vendored` feature it compiles libusb's
   C sources, which are **LGPL-2.1-or-later**. That is used only by the optional `rusb` backend.
 
-All of these can be combined with GPL-3.0. Release binaries should ship the dependency notices
-(to do before the first release).
+All of these can be combined with GPL-3.0. Release archives ship them in
+`THIRD-PARTY-LICENSES` (generated by `scripts/third-party-licenses.py`).
 
