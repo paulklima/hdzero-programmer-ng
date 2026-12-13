@@ -1,3 +1,4 @@
+mod releases;
 mod runlog;
 
 use std::fs;
@@ -102,7 +103,12 @@ enum Cmd {
     FlashVtx {
         /// Release .zip (e.g. hdzero_whoop.zip), a raw HDZERO_TX.bin, or an earlier
         /// `hdz dump` / backup of this VTX (restores it exactly)
-        file: PathBuf,
+        #[arg(required_unless_present = "version", conflicts_with = "version")]
+        file: Option<PathBuf>,
+
+        /// Download this official release instead of using a file: a tag like v1.7.0, or latest
+        #[arg(long, value_name = "TAG")]
+        version: Option<String>,
 
         /// VTX target, e.g. whoop, hdzero_race_v3, 0x54 (default: the ID already on the VTX)
         #[arg(long)]
@@ -128,7 +134,12 @@ enum Cmd {
     /// that differ are rewritten; the regions read for that are saved as a backup first.
     FlashMonitor {
         /// HDZero_Monitor.bin from a release, or a backup written by this command (restore)
-        file: PathBuf,
+        #[arg(required_unless_present = "version", conflicts_with = "version")]
+        file: Option<PathBuf>,
+
+        /// Download this official release instead of using a file: a tag like v1.2.1, or latest
+        #[arg(long, value_name = "TAG")]
+        version: Option<String>,
 
         /// Really write. Without it, only compare and show what would happen.
         #[arg(long)]
@@ -144,6 +155,16 @@ enum Cmd {
 
         #[command(flatten)]
         probe: ProbeArgs,
+    },
+    /// List official firmware releases on GitHub (needs internet)
+    Releases {
+        /// vtx or monitor
+        #[arg(value_parser = ["vtx", "monitor"])]
+        device: String,
+
+        /// Show all releases instead of the newest 10
+        #[arg(long)]
+        all: bool,
     },
     /// Monitor settings over I2C: without options read them; with options change only those
     Monitor {
@@ -250,6 +271,7 @@ impl Cmd {
             Cmd::Monitor { .. } => "monitor",
             Cmd::FlashVtx { .. } => "flash-vtx",
             Cmd::FlashMonitor { .. } => "flash-monitor",
+            Cmd::Releases { .. } => "releases",
         }
     }
 }
@@ -376,6 +398,7 @@ fn main() -> ExitCode {
         ),
         Cmd::FlashVtx {
             file,
+            version,
             target,
             write,
             force,
@@ -386,6 +409,7 @@ fn main() -> ExitCode {
             &probe,
             FlashVtxOpts {
                 file,
+                version,
                 target,
                 write,
                 force,
@@ -395,6 +419,7 @@ fn main() -> ExitCode {
         ),
         Cmd::FlashMonitor {
             file,
+            version,
             write,
             all_blocks,
             out,
@@ -402,12 +427,16 @@ fn main() -> ExitCode {
         } => flash_monitor_cmd(
             cli.verbose,
             &probe,
-            &file,
-            write,
-            all_blocks,
-            &out,
+            FlashMonitorOpts {
+                file,
+                version,
+                write,
+                all_blocks,
+                out,
+            },
             &mut timings,
         ),
+        Cmd::Releases { device, all } => releases_cmd(&device, all),
         Cmd::Monitor { probe, set, hold } => monitor_cmd(
             cli.verbose,
             &probe,
@@ -740,7 +769,8 @@ fn dump_cmd(
 
 /// Read with a live progress line on the console (the log only gets the timing line).
 struct FlashVtxOpts {
-    file: PathBuf,
+    file: Option<PathBuf>,
+    version: Option<String>,
     target: Option<String>,
     write: bool,
     force: bool,
@@ -811,6 +841,94 @@ fn load_vtx_input(path: &std::path::Path) -> anyhow::Result<VtxInput> {
     }
 }
 
+fn check_vtx_header(input: &VtxInput, force: bool) -> anyhow::Result<()> {
+    let fw: &[u8] = match input {
+        VtxInput::Firmware(fw) => fw,
+        VtxInput::Dump(region) => &region[..vtx::firmware_len(region)],
+    };
+    if !vtx::looks_like_vtx_firmware(fw) {
+        if !force {
+            bail!(
+                "this doesn't look like HDZero VTX firmware (starts with {:02X?}); \
+                 use --force if you are sure",
+                &fw[..fw.len().min(4)]
+            );
+        }
+        errln!("warning: unrecognised firmware header, continuing because of --force");
+    }
+    Ok(())
+}
+
+/// Download the release zip for `target` and load it.
+fn download_vtx(
+    version: &str,
+    target: &vtx::Target,
+    out_dir: &std::path::Path,
+) -> anyhow::Result<VtxInput> {
+    if vtx::target_by_id(target.id).is_none() {
+        bail!(
+            "no official firmware for custom target ID 0x{:02X}; pass a file",
+            target.id
+        );
+    }
+    let all = releases::list(releases::VTX_REPO)?;
+    let rel = releases::pick(&all, version)?;
+    out!(
+        "release: {} {} ({})",
+        releases::VTX_REPO,
+        rel.tag_name,
+        rel.date()
+    );
+    let path = releases::fetch_asset(
+        releases::VTX_REPO,
+        rel,
+        &format!("{}.zip", target.name),
+        out_dir,
+    )?;
+    load_vtx_input(&path)
+}
+
+fn releases_cmd(device: &str, all: bool) -> anyhow::Result<ExitCode> {
+    let repo = if device == "vtx" {
+        releases::VTX_REPO
+    } else {
+        releases::MONITOR_REPO
+    };
+    let list = releases::list(repo)?;
+    out!("{repo}: {} releases", list.len());
+    let latest = list
+        .iter()
+        .find(|r| !r.prerelease)
+        .map(|r| r.tag_name.clone());
+    for r in list.iter().take(if all { usize::MAX } else { 10 }) {
+        let mut flags = String::new();
+        if Some(&r.tag_name) == latest.as_ref() {
+            flags.push_str(" (latest)");
+        }
+        if r.prerelease {
+            flags.push_str(" (pre-release)");
+        }
+        let assets = if device == "vtx" {
+            let mut names: Vec<_> = r
+                .assets
+                .iter()
+                .filter_map(|a| a.name.strip_suffix(".zip"))
+                .map(|n| n.trim_start_matches("hdzero_"))
+                .collect();
+            names.sort();
+            names.join(" ")
+        } else {
+            r.assets
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        out!("  {:<14} {}{flags}  {assets}", r.tag_name, r.date());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn target_label(id: u8) -> String {
     match vtx::target_by_id(id) {
         Some(t) => format!("0x{id:02X} ({})", t.name),
@@ -834,7 +952,6 @@ fn flash_vtx_cmd(
     timings: &mut Timings,
 ) -> anyhow::Result<ExitCode> {
     // Everything that can be checked without hardware first.
-    let input = load_vtx_input(&opts.file)?;
     let requested = match &opts.target {
         Some(t) => Some(vtx::parse_target(t).with_context(|| {
             format!(
@@ -844,19 +961,16 @@ fn flash_vtx_cmd(
         })?),
         None => None,
     };
-    let fw: &[u8] = match &input {
-        VtxInput::Firmware(fw) => fw,
-        VtxInput::Dump(region) => &region[..vtx::firmware_len(region)],
+    // With --version and no --target, the target (and so the asset) is only known after
+    // reading the ID byte from the VTX.
+    let mut input = match (&opts.file, &opts.version, &requested) {
+        (Some(f), _, _) => Some(load_vtx_input(f)?),
+        (None, Some(v), Some(t)) => Some(download_vtx(v, t, &opts.out)?),
+        (None, Some(_), None) => None,
+        (None, None, _) => bail!("give a firmware file or --version"),
     };
-    if !vtx::looks_like_vtx_firmware(fw) {
-        if !opts.force {
-            bail!(
-                "this doesn't look like HDZero VTX firmware (starts with {:02X?}); \
-                 use --force if you are sure",
-                &fw[..fw.len().min(4)]
-            );
-        }
-        errln!("warning: unrecognised firmware header, continuing because of --force");
+    if let Some(i) = &input {
+        check_vtx_header(i, opts.force)?;
     }
 
     let mut dev = timings.time("open CH341", None, || open(verbose))?;
@@ -880,6 +994,24 @@ fn flash_vtx_cmd(
         crc32fast::hash(&current[..cur_len]),
         target_label(cur_id)
     );
+
+    let input = match input.take() {
+        Some(i) => i,
+        None => {
+            let t = vtx::target_by_id(cur_id).with_context(|| {
+                format!(
+                    "the VTX has no known target ID ({}), so pass --target to choose the \
+                     firmware. Known: {}",
+                    target_label(cur_id),
+                    target_list()
+                )
+            })?;
+            let version = opts.version.as_deref().unwrap_or("latest");
+            let i = download_vtx(version, t, &opts.out)?;
+            check_vtx_header(&i, opts.force)?;
+            i
+        }
+    };
 
     // Which target ID to write.
     let target_id = match (&requested, &input) {
@@ -986,15 +1118,50 @@ fn flash_vtx_cmd(
     Ok(ExitCode::SUCCESS)
 }
 
+struct FlashMonitorOpts {
+    file: Option<PathBuf>,
+    version: Option<String>,
+    write: bool,
+    all_blocks: bool,
+    out: PathBuf,
+}
+
 fn flash_monitor_cmd(
     verbose: bool,
     args: &ProbeArgs,
-    file: &std::path::Path,
-    write: bool,
-    all_blocks: bool,
-    out_dir: &std::path::Path,
+    opts: FlashMonitorOpts,
     timings: &mut Timings,
 ) -> anyhow::Result<ExitCode> {
+    let FlashMonitorOpts {
+        file,
+        version,
+        write,
+        all_blocks,
+        out,
+    } = opts;
+    let out_dir = out.as_path();
+    let downloaded;
+    let file = match (file.as_deref(), version.as_deref()) {
+        (Some(f), _) => f,
+        (None, Some(v)) => {
+            let all = releases::list(releases::MONITOR_REPO)?;
+            let rel = releases::pick(&all, v)?;
+            out!(
+                "release: {} {} ({})",
+                releases::MONITOR_REPO,
+                rel.tag_name,
+                rel.date()
+            );
+            downloaded = releases::fetch_asset(
+                releases::MONITOR_REPO,
+                rel,
+                releases::MONITOR_ASSET,
+                out_dir,
+            )?;
+            downloaded.as_path()
+        }
+        (None, None) => bail!("give a firmware file or --version"),
+    };
     let data = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let fw =
         MonitorFirmware::parse(&data).with_context(|| format!("parsing {}", file.display()))?;
