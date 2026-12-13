@@ -1,0 +1,91 @@
+# Opens an issue when the official hd-zero/hdzero-programmer gets new commits on main
+# or publishes a release whose tag is not yet in this repository.
+name: Upstream watch
+
+on:
+  schedule:
+    - cron: "17 5 * * *"   # daily, 05:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: hd-zero/hdzero-programmer
+  LABEL: upstream-sync
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch --no-tags upstream main
+          gh label create "$LABEL" --color FBCA04 \
+            --description "Changes in official hd-zero/hdzero-programmer" --force
+
+      - name: New commits on upstream main
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse upstream/main)
+          if git merge-base --is-ancestor "$sha" HEAD; then
+            echo "Up to date with upstream main ($sha)."
+            exit 0
+          fi
+          title="Upstream: new commits on main (up to ${sha:0:7})"
+          if gh issue list --state all --label "$LABEL" --limit 500 --json title --jq '.[].title' \
+               | grep -qxF "$title"; then
+            echo "Issue already exists: $title"
+            exit 0
+          fi
+          base=$(git merge-base HEAD upstream/main)
+          {
+            echo "New commits on [\`${UPSTREAM}\`](https://github.com/${UPSTREAM}) \`main\` that are not in our \`main\`:"
+            echo
+            echo '```'
+            git log --format='%h %ad %an  %s' --date=short HEAD..upstream/main
+            echo '```'
+            echo
+            echo "Changed files:"
+            echo
+            echo '```'
+            git diff --stat "$base" upstream/main
+            echo '```'
+            echo
+            echo "Compare: https://github.com/${UPSTREAM}/compare/${base}...${sha}"
+            echo
+            echo "- [ ] Merge into the Python tool (\`git merge upstream/main\`)"
+            echo "- [ ] Port relevant changes (flash IDs, devices, firmware sources/formats) to \`rust/\`"
+            echo "- [ ] Port relevant changes to \`web/\`"
+          } > body.md
+          gh issue create --title "$title" --body-file body.md --label "$LABEL"
+
+      - name: New upstream releases
+        run: |
+          set -euo pipefail
+          gh api "repos/${UPSTREAM}/releases?per_page=20" \
+            --jq '.[] | select(.draft | not) | [.tag_name, .html_url, .published_at] | @tsv' \
+          | while IFS=$'\t' read -r tag url published; do
+              if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+                continue
+              fi
+              title="Upstream release: ${tag}"
+              if gh issue list --state all --label "$LABEL" --limit 500 --json title --jq '.[].title' \
+                   | grep -qxF "$title"; then
+                continue
+              fi
+              printf 'Official release **%s** published %s:\n%s\n\n- [ ] Fetch tags (`git fetch upstream --tags`) and push them\n- [ ] Review release notes for device support changes (Python / rust / web)\n' \
+                "$tag" "$published" "$url" > rel.md
+              gh issue create --title "$title" --body-file rel.md --label "$LABEL"
+            done

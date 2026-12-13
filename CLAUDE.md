@@ -1,0 +1,82 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+`hdzero-programmer-ng`: an unofficial GitHub fork of the official
+[hd-zero/hdzero-programmer](https://github.com/hd-zero/hdzero-programmer), organised as a monorepo.
+It flashes firmware onto HDZero VTX, Monitor and Event VRX (via a CH341A USB adapter, SPI/I2C) and
+the HDZero Radio (USB serial: AT commands, XMODEM, esptool).
+
+| Path | Content |
+|---|---|
+| repo root | Python/tkinter tool: official upstream code + our fixes |
+| `rust/` | planned Rust CLI/GUI (binary releases) |
+| `web/` | planned WebUSB / Web Serial flasher (Rust core via WASM) |
+| `docs/ANALYSIS.md` | **read first**: device protocols, upstream bugs, fork landscape, Rust/web evaluation |
+
+`_legacy/` (git-ignored, local only) holds the retired Fiorix-based Linux fork, including WCH's
+`libch347.so`, the `ch34x_pis` kernel driver submodule, a VTX flash dump (`dump.bin`) and a git
+bundle of its history. Use it as a reference only; never copy code from it into the repo.
+
+## Upstream policy
+
+- Remote `upstream` = hd-zero/hdzero-programmer. **Merge** `upstream/main` into `main`; never rebase
+  or rewrite upstream history.
+- Keep the diff in upstream's Python files small so merges stay easy. Prefer new modules and
+  minimal hooks over restructuring upstream files.
+- The FiorixF1 fork is deliberately **not** a base. Its ideas (Linux support, CRC-based detect)
+  are rewritten, not copied: neither repo has a license.
+- `.github/workflows/upstream-watch.yml` opens `upstream-sync` issues for new upstream commits and
+  releases. Device-support changes (flash IDs, products, firmware URLs/formats) must also be
+  carried over to `rust/` and `web/`.
+- Release tags: `py-v…` (Python), `rs-v…` (Rust). Upstream's own tags (`v1.0.2`, `v2.1.0`) are kept
+  as they are.
+
+## Licensing
+
+The upstream Python code has no license file. Don't add a root `LICENSE` that would claim to
+license it. New code in `rust/` and `web/` gets its own license (not decided yet).
+
+## Running the Python tool (upstream state)
+
+Upstream is **Windows only**: Python 3.10.5 **32-bit** (CH341DLL limitation).
+```
+pip install Pillow pyserial esptool xmodem requests pyinstaller
+python hdzero_programmer.py
+pyinstaller ./hdzero_programmer.py --onefile
+```
+Linux/macOS support is not in the repo yet; the planned approach is a userspace libusb CH341
+transport (no kernel module).
+
+## Python architecture (upstream)
+
+- **Threads:** UI (`main_window.py`, tkinter, `refresh()` polls every 100 ms), download
+  (`download.py`), CH341 worker (`ch341.py`, `ch341_thread_proc`). They communicate through enum
+  states and globals in `global_var.py` (`ch341_status`, `download_status`).
+- **Tabs:** `frame_vtx.py`, `frame_monitor.py` (settings sliders; also sends I2C writes and the
+  heartbeat **from the UI thread**), `frame_event_vrx.py`, `frame_radio.py`; shared
+  `frame_programmer.py` and `frame_statusbar.py`.
+- **Radio:** `program_radio.py` (pyserial, esptool via `sys.argv`, xmodem).
+- **Firmware sources:** GitHub releases of `hd-zero/hdzero-vtx` (+ `src/common.h` for VTX IDs,
+  `vtx_targets.png`), `hd-zero/monitor`, `hd-zero/event-vrx`, `hd-zero/hdzero-radio`
+  (`download.py`, `parse_file.py`).
+
+## Key hardware facts / gotchas
+
+- CH341A USB ID `1a86:5512`. Flash-chip select via `CH341SetOutput(0, 0x03, 0xFF00, X)`:
+  switch0 `0x4300`, switch1 `0x8300`, switch2 **`0xC800`**, release `0xC200`.
+- VTX: 3 flash chips, all must report the same JEDEC ID: `0xEF4014`, `0x5E6014` or `0x856014`.
+  Firmware < 64 KB at 0, plus a 1-byte target ID at `0x10000`.
+- Monitor: I2C device `0x65`. Write regs `0x14`–`0x1A`, read regs `0x22`–`0x28`, version `0xFF`.
+  Heartbeat counter at `0x13` about every 100 ms or the monitor drops out. Keep the 1 ms delay
+  after each I2C write.
+- Event VRX: file starts with an 8-digit ASCII header (DM5680 size + 2560), then DM5680 + FPGA images.
+- Known upstream weak spots (see ANALYSIS section 4):
+  - unlocked concurrent device access (UI thread vs worker)
+  - `flash_wait_busy()` has no timeout
+  - verification is weak or missing
+  - radio flashing continues after a firmware parse error
+  - serial ports are matched by description string
+- Never write the VTX EEPROM. Offer a flash dump before writing.
