@@ -56,7 +56,14 @@ fn probe(verbose: bool) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Detected::Unknown => {
-            println!("result: no known HDZero device (check the VTX connection / power)");
+            if report.ids.iter().all(|&id| id == 0xFF_FFFF || id == 0) {
+                println!(
+                    "result: no flash chip answered. Is the device powered on (VTX/Monitor need \
+                     their own power) and connected?"
+                );
+            } else {
+                println!("result: flash chips answered, but not as a known HDZero device");
+            }
             Ok(ExitCode::from(2))
         }
     }

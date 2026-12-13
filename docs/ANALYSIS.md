@@ -306,8 +306,10 @@ tool `gvotteler/hdzero-programmer-tool-mac` (flashrom-based).
 
 Implications:
 - The Monitor and Event VRX connect over plain USB-C, yet the code talks to them through the
-  CH341 API. They most likely contain an on-board CH341 (unverified; confirm with `lsusb`).
-  This matters for the Rust USB layer and for udev rules.
+  CH341 API. **Verified for the Monitor (2026-12-13):** it enumerates as `1a86:5512` with a
+  built-in CH341, but **only when powered on by its own supply**. Its flash chips are W25Q80
+  (switch0, DM5680), W25Q128 (switch1, FPGA) and W25Q128 (switch2, "8339"). Event VRX is still
+  unverified.
 - The device repos (`monitor`, `event-vrx`, `hdzero-radio`) have empty READMEs and no
   instructions; the docs site (`hd-zero/hdzero-docs`) is the authoritative user documentation.
 - A Linux or cross-platform tool fills a real, officially acknowledged gap (upstream issue #1,

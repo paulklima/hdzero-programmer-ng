@@ -8,8 +8,33 @@ BuildID `904353823db4ca36bc6836099457d1a88091aaf5`, sha256 prefix `90176993c885a
 shipped in the retired Linux fork), plus the open-source `ch34x_pis` kernel driver V1.5. The
 analysis was done for interoperability; the library is not redistributed here.
 
-**Status:** statically derived, **not yet verified on hardware**. Items marked ⚠ need a `usbmon`
-capture or a hardware test.
+**Status:** statically derived. **SetOutput mux, CS0, SPI stream and bit order were verified on
+hardware on 2026-12-13** with `hdz probe` (Rust, libusb, no WCH driver) against an HDZero
+Monitor. Items still marked ⚠ (I2C packing, other CS indices, Event VRX mux values) are unverified.
+
+### Hardware verification log
+
+2026-12-13, HDZero Monitor (powered on, USB-C, built-in CH341 `1a86:5512`), `hdz probe -v`:
+
+```
+> AA 61 00
+> A1 6A 03 43 FF 00 00 00 00 00 00      switch0
+> AB B6 7F 20                           CS0 low
+> A8 F9 00 00 00                        0x9F (bit-reversed)
+< FF F7 02 28                           → EF 40 14  W25Q80   (DM5680 image)
+> AB B7 20                              CS release
+> A1 6A 03 83 FF …                      switch1 → EF 40 18  W25Q128 (FPGA image)
+> A1 6A 03 C8 FF …                      switch2 → EF 40 18  W25Q128 ("8339" image)
+> A1 6A 03 C2 FF …                      release
+```
+
+The different ID behind switch0 proves the mux really switches chips. Sending chip select and
+data as separate bulk transfers works; the library's single-buffer packing is not required.
+
+Notes from the tests:
+- The Monitor only enumerates on USB when it is **powered on by its own supply**.
+- A whoop VTX on the programmer dongle read `0xFFFFFF` on all chips: no chip answered.
+  This is presumably a power or connection issue on the VTX side (to be re-tested).
 
 ## Transport
 
@@ -54,7 +79,7 @@ Event VRX uses `SetOutput(0, 0x03, 0xFFFFFFFF, X)`:
 | `0xFFFF40FF` | `A1 6A 03 40 FF FF FF 0F 00 00 00` |
 | `0xFFFF80FF` | `A1 6A 03 80 FF FF FF 0F 00 00 00` |
 
-⚠ **Mux hypothesis:** every SPI transfer rewrites D0–D5 through the UIO command (below), so only
+**Mux** (switching verified on hardware; which pins do it is still a hypothesis): every SPI transfer rewrites D0–D5 through the UIO command (below), so only
 **D6/D7** survive between transfers. The mux is therefore probably a 2-bit select on D6/D7:
 switch0 = D6, switch1 = D7, switch2 = D6+D7, and the Event VRX uses D6 (5680) / D7 (FPGA). That
 also explains why flashrom (UIO only, D0–D5) cannot select the HDZero flash chips. To be confirmed

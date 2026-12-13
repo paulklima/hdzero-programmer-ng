@@ -3,8 +3,8 @@
 Native reimplementation of the HDZero Programmer as a single binary, `hdz`. It talks to the CH341A
 directly over USB (libusb), with **no WCH kernel module or vendor library**.
 
-**Status:** first milestone, a read-only `probe` to verify the decoded CH341 protocol on real
-hardware. The protocol is in [`docs/CH341-PROTOCOL.md`](../docs/CH341-PROTOCOL.md).
+**Status:** first milestone, a read-only `probe`. **Verified on hardware (2026-12-13):** the
+decoded mux, chip-select and SPI work against an HDZero Monitor, with no WCH driver. The protocol is in [`docs/CH341-PROTOCOL.md`](../docs/CH341-PROTOCOL.md).
 
 ## Workspace
 
@@ -43,7 +43,14 @@ needs nothing.
 
 ## Probe (read-only, safe)
 
-Connect the programmer dongle to a VTX (as for flashing), then:
+**Power first:** the device must run on its own power. The Monitor only shows up on USB
+(`1a86:5512`) when it is switched on. Use a USB **data** cable; charge-only cables show nothing in
+`lsusb`.
+
+- **VTX:** programmer dongle → VTX
+- **Monitor:** USB-C directly; it has a built-in CH341 (verified)
+
+Then:
 
 ```bash
 ./hdz probe          # add -v to print every USB packet
