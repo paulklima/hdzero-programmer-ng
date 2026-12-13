@@ -1,6 +1,7 @@
 # Rust tool
 
-> Online version of this file: https://github.com/paulklima/hdzero-programmer-ng/blob/develop/rust/README.md
+> Online version of this file: https://github.com/paulklima/hdzero-programmer-ng/blob/main/rust/README.md (latest release;
+> the README inside a release archive matches that release)
 >
 > Examples run `./hdz` from the folder where the binary is: the extracted release archive, or
 > `rust/target/docker/release/` after `make build`. On Windows use `.\hdz.exe` (no `sudo`).
@@ -108,8 +109,9 @@ dongle and for the Monitor's built-in CH341:
 
 This **replaces WCH's driver, so the official HDZero Programmer stops working** with that device
 until you switch back: Device Manager → the device → *Uninstall device* (tick "delete the driver"
-if offered), re-plug, and reinstall WCH's driver if Windows doesn't. An "access denied" or "busy"
-error from `hdz` usually means the device is still on WCH's driver, or the official tool is open.
+if offered), re-plug, and reinstall WCH's driver if Windows doesn't. A "transport error: incompatible
+driver is installed for this device" (or "access denied"/"busy") from `hdz` usually means the
+device is still on WCH's driver, or the official tool is open.
 Please report your results: Windows is built and starts in CI, but no device test has been done.
 
 macOS needs no driver.
@@ -151,8 +153,9 @@ With `--wait`, opening the adapter is retried too, so you can start `hdz` before
   ends or times out (after 5 min at most). A second Ctrl-C quits at once.
 - During a flash write (erase, program, verify) it lets the write finish and stops right after
   it. Measured: about 1.4 s for the VTX, about 27 s for a typical Monitor update (17 blocks);
-  `flash-monitor --rewrite` (all 127 blocks) writes for about 3.4 min (measured 200 s; the whole run with reading takes about 5.6 min). `hdz` prints the expected
-  time when the write starts.
+  `flash-monitor --rewrite` (all 127 blocks) writes for about 3.3 min (measured 200 s; the
+  whole run with reading takes about 5.6 min). `hdz` prints the expected time (its estimate for
+  `--rewrite` is 3.4 min) when the write starts.
 - Ctrl-C during the backup read stops before anything is written.
 - A third Ctrl-C during a write quits at once anyway; the device then needs to be flashed again
   (it isn't bricked: the backup restores it).
