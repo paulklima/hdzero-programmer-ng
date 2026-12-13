@@ -2,6 +2,8 @@
 
 pub mod flash;
 pub mod monitor;
+pub mod vtx;
+pub mod zipfile;
 
 use std::time::Duration;
 
