@@ -15,7 +15,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Tag must match rust/Cargo.toml
         id: v
         env:
@@ -35,6 +35,8 @@ jobs:
     uses: ./.github/workflows/rust-build.yml
     with:
       version: ${{ needs.version.outputs.version }}
+      # No macOS in releases for now (scarce runners); see rust/README.md "Build on a Mac".
+      macos: false
 
   draft-release:
     needs: [version, build]
@@ -47,7 +49,7 @@ jobs:
       TAG: ${{ github.ref_name }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: hdz-*
           path: dist
@@ -66,8 +68,9 @@ jobs:
           Unofficial \`hdz\` CLI ${VERSION} for HDZero VTX and Monitor (CH341A programmer).
 
           Downloads: Linux x86_64 / aarch64 (built on Debian 12; runs with glibc 2.36 or newer),
-          Windows x86_64, macOS universal (arm64 + x86_64). Each archive contains the binary, LICENSE (GPL-3.0-or-later) and
-          THIRD-PARTY-LICENSES. Verify downloads with \`sha256sum -c SHA256SUMS --ignore-missing\`.
+          Windows x86_64. Each archive contains the binary, LICENSE (GPL-3.0-or-later) and
+          THIRD-PARTY-LICENSES. macOS: no prebuilt binary yet; see "Build on a Mac" in
+          rust/README.md. Verify downloads with \`sha256sum -c SHA256SUMS --ignore-missing\`.
 
           See rust/README.md for usage.
           EOF

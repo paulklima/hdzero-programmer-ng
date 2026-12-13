@@ -35,11 +35,10 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+      # rust/rust-toolchain.toml pins the version (same as the Docker image of `make check`).
       - name: Toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
+        run: rustc --version && cargo clippy --version
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -51,23 +50,21 @@ jobs:
   msrv:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+      # `+1.85` overrides rust/rust-toolchain.toml.
       - name: Toolchain
-        run: |
-          rustup toolchain install 1.85 --profile minimal
-          rustup default 1.85
+        run: rustup toolchain install 1.85 --profile minimal
       - name: Check
-        run: cargo check --workspace --locked
+        run: cargo +1.85 check --workspace --locked
 
   # Builds without the native USB backends, as the web flasher will need.
   portability:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+      # rust/rust-toolchain.toml includes the wasm32 target.
       - name: Toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
-          rustup default stable
+        run: rustc --version
       - name: ch341 without default features (no rusb / nusb)
         run: cargo check -p ch341 --no-default-features --locked
       # Compile check only: hdzero-core still uses std::time::Instant and std::thread::sleep,
@@ -77,3 +74,7 @@ jobs:
 
   build:
     uses: ./.github/workflows/rust-build.yml
+    with:
+      # macOS runners are scarce: only when started by hand (Actions tab → Rust → Run workflow);
+      # releases don't include macOS for now.
+      macos: ${{ github.event_name == 'workflow_dispatch' }}

@@ -1,0 +1,8 @@
+# One Rust version everywhere: the Docker build image (rust/Dockerfile), CI and native builds, so
+# `make check` and CI run the same clippy and rustfmt. Bump deliberately, together with the
+# `FROM` line in rust/Dockerfile and the `container:` images in .github/workflows/rust-build.yml.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"
