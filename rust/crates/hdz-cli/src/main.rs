@@ -390,6 +390,9 @@ fn probe_cmd(verbose: bool, args: &ProbeArgs, timings: &mut Timings) -> anyhow::
     })
 }
 
+/// How long to poll for written monitor settings to show up in the read registers.
+const READBACK_TIMEOUT: Duration = Duration::from_secs(3);
+
 fn print_settings(s: &Settings) {
     for f in Field::ALL {
         let v = s.get(f);
@@ -420,8 +423,8 @@ fn monitor_cmd(
     let mut mon = Monitor::attach(&mut dev).context("selecting flash 1")?;
     std::thread::sleep(monitor::CONNECT_SETTLE);
 
+    // Upstream order: read the settings first, without a heartbeat.
     let (version, before) = timings.time("read settings", None, || {
-        mon.heartbeat()?;
         let v = mon.read_version()?;
         let s = mon.read_settings()?;
         Ok((v, s))
@@ -431,49 +434,86 @@ fn monitor_cmd(
     print_settings(&before);
 
     let changes = set.changes();
-    let mut failed = false;
-    if !changes.is_empty() {
-        let mut expected = before;
-        for &(f, v) in &changes {
-            expected.set(f, v);
+    if changes.is_empty() && hold.is_zero() {
+        // Read-only: no heartbeat, no writes.
+        mon.detach().context("releasing flash mux")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Once the heartbeat runs, the monitor uses all seven write registers, so (like upstream's
+    // `write_setting` on connect) always write the full set: current values, out-of-range ones
+    // replaced by the defaults, plus the requested changes.
+    let mut target = before.sanitized();
+    for f in Field::ALL {
+        if target.get(f) != before.get(f) {
+            out!(
+                "note: {} {} is out of range, writing the default {}",
+                f.name(),
+                before.get(f),
+                f.display(target.get(f))
+            );
         }
-        timings.time("write settings", None, || {
-            mon.heartbeat()?;
-            for &(f, v) in &changes {
+    }
+    for &(f, v) in &changes {
+        target.set(f, v);
+    }
+    timings.time("write settings", None, || {
+        for f in Field::ALL {
+            if target.get(f) != before.get(f) {
                 out!(
                     "write {:<22} {} -> {}",
                     f.name(),
                     f.display(before.get(f)),
-                    f.display(v)
+                    f.display(target.get(f))
                 );
-                mon.write_field(f, v)?;
             }
-            Ok(())
-        })?;
-        // Give the monitor a moment to apply them, keeping the heartbeat going.
-        mon.hold(Duration::from_millis(300))?;
-        let after = timings.time("read back", None, || Ok(mon.read_settings()?))?;
+        }
+        mon.write_settings(&target)?;
+        mon.heartbeat()?;
+        Ok(())
+    })?;
+
+    // The monitor applies writes with some delay; poll (keeping the heartbeat going) and log it.
+    let t = Instant::now();
+    let mut after = before;
+    let matched = timings.time("read back", None, || {
+        while t.elapsed() < READBACK_TIMEOUT {
+            mon.hold(monitor::HEARTBEAT_PERIOD)?;
+            after = mon.read_settings()?;
+            if after == target {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })?;
+    let failed = if matched {
+        out!("readback OK after {:.1}s", t.elapsed().as_secs_f64());
+        false
+    } else {
         out!("settings now:");
         print_settings(&after);
         for f in Field::ALL {
-            if after.get(f) != expected.get(f) {
+            if after.get(f) != target.get(f) {
                 errln!(
-                    "readback mismatch: {} is {}, expected {}",
+                    "readback mismatch after {:.1}s: {} reads {}, wrote {}",
+                    READBACK_TIMEOUT.as_secs_f64(),
                     f.name(),
                     after.get(f),
-                    expected.get(f)
+                    target.get(f)
                 );
-                failed = true;
             }
         }
-        if !failed {
-            out!("readback OK ({} setting(s) changed)", changes.len());
-        }
-    }
+        true
+    };
 
     if !hold.is_zero() {
         out!("holding the USB heartbeat for {}s ...", hold.as_secs());
         timings.time("hold", None, || Ok(mon.hold(hold)?))?;
+        let end = mon.read_settings()?;
+        if end != after {
+            out!("settings after hold:");
+            print_settings(&end);
+        }
     }
     mon.detach().context("releasing flash mux")?;
     Ok(if failed {

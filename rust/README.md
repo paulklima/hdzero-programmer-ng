@@ -100,11 +100,13 @@ sudo ./rust/target/docker/release/hdz monitor
 ```
 
 It prints the FPGA version and the seven settings (brightness, contrast, saturation, backlight,
-cell count, warning cell voltage, OSD). With options it writes only those settings, reads all of
-them back and checks them:
+cell count, warning cell voltage, OSD); a plain read sends no heartbeat and writes nothing. With
+options it changes those settings. Like upstream it always writes all seven (the current values
+plus your changes): once the heartbeat runs, the Monitor uses every write register, and unwritten
+ones would be 0. Then it polls the read registers for up to 3 s until they match:
 
 ```sh
-sudo ./rust/target/docker/release/hdz monitor --backlight 50 --osd off
+sudo ./rust/target/docker/release/hdz monitor --backlight 50 --osd off   # others unchanged
 sudo ./rust/target/docker/release/hdz monitor --defaults          # upstream's "Reset" button
 sudo ./rust/target/docker/release/hdz monitor --brightness 120 --hold 10
 ```

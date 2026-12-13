@@ -160,7 +160,19 @@ Packing decoded from `CH34xStreamI2C` (2026-12-13):
   single-packet transactions (register access).
 
 `CH341ReadI2C(0, 0x65, reg)` therefore = `AA 74 82 CA reg 74 81 CB C0 75 00` → 1 byte, and
-`CH341WriteI2C(0, 0x65, reg, v)` = `AA 74 83 CA reg v 75 00`. ⚠ Not yet confirmed on hardware.
+`CH341WriteI2C(0, 0x65, reg, v)` = `AA 74 83 CA reg v 75 00`. **Verified on hardware
+(2026-12-13, Monitor FPGA version 0x1E):** reads return the Monitor's settings, and writes take
+effect.
+
+Monitor behaviour seen on hardware:
+
+- A read right after connecting returns the Monitor's real settings.
+- After a session with a heartbeat but only one register written, the next session read 0 for
+  brightness, contrast, saturation and OSD (cell count 1, warning 28). So with the heartbeat
+  running, the Monitor appears to use all write registers `0x14..=0x1A`, unwritten ones as 0. This
+  is why upstream writes back all seven values on connect; `hdz` now does the same.
+- A written value was not visible in the read registers 0.3 s later, but was in the next run
+  (seconds later). The exact delay is still to be measured (`hdz monitor` logs it).
 
 HDZero Monitor: device `0x65`, `write_I2C(dev, reg, byte)` = START, OUT `CA reg byte`, STOP.
 Reads use the register addresses from `docs/ANALYSIS.md` section 3.
