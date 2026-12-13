@@ -19,12 +19,14 @@ env:
   UPSTREAM: hd-zero/hdzero-programmer
   LABEL: upstream-sync
   GH_TOKEN: ${{ github.token }}
+  # gh prefers a git remote named "upstream" as its target repo; pin it to this repo.
+  GH_REPO: ${{ github.repository }}
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
