@@ -23,13 +23,14 @@ device access, the main instability in the Python tool, impossible.
 
 - **Without a Rust toolchain:** every push builds Linux, Windows and macOS binaries. Download
   `hdz-<os>` from the run's *Artifacts* in the repo's Actions tab ("Rust" workflow).
-- **Build yourself:**
+- **Build in a Docker container** (only Docker needed; runs at `nice 10`), from the repo root:
   ```bash
-  cd rust
-  cargo test --workspace
-  cargo build --release -p hdz-cli     # → target/release/hdz
+  make build      # → rust/target/docker/release/hdz
+  make check      # fmt check + clippy + tests, same as CI
+  make help       # all targets; NICE=n changes the priority
   ```
-  This needs a C compiler, because libusb is built from source.
+- **Build natively:** `cd rust && cargo build --release -p hdz-cli` (needs Rust and a C compiler,
+  because libusb is built from source).
 
 ## Linux setup (one time)
 

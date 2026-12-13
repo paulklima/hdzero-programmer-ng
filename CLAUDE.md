@@ -48,6 +48,14 @@ bundle of its history. Use it as a reference only; never copy code from it into 
 The upstream Python code has no license file. Don't add a root `LICENSE` that would claim to
 license it. New code in `rust/` and `web/` gets its own license (not decided yet).
 
+## Building the Rust tool
+
+Use the top-level `Makefile`; it builds in a Docker container (`rust/Dockerfile`) at **nice 10**
+so the user's machine stays responsive. `make check` (fmt + clippy + tests) before committing;
+`make build` produces `rust/target/docker/release/hdz`. Any other heavy command (native `cargo`,
+`docker build`, ...) should also run under `nice -n 10`. The user tests on hardware with CI
+artifacts or this binary, using `sudo`; there is no udev rule on the host yet.
+
 ## Running the Python tool (upstream state)
 
 Upstream is **Windows only**: Python 3.10.5 **32-bit** (CH341DLL limitation).
