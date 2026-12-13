@@ -200,3 +200,12 @@ Reads use the register addresses from `docs/ANALYSIS.md` section 3.
 Timing: erase (64 KB block + 4 KB sector) + program + verify of the 68 KiB region take 1.4 s;
 the automatic 1 MiB backup takes 8.6 s at 119 KiB/s.
 
+## Read speed is limited by the CH341A itself (measured 2026-12-13)
+
+Same VTX, 1 MiB `--verify` dumps: rusb (one blocking read at a time) 8.59 s, nusb with 32 queued
+reads 8.56 s; byte-identical. nusb with queue depth 1, 4, 8 and 64: all 120 KiB/s. So the host
+is not the bottleneck: ~3,960 packets/s = ~252 µs per 31-byte packet = 248 SPI bits, i.e. the
+CH341A shifts SPI at roughly 1 MHz. Consequence: 16 MiB takes ~2 min 17 s to read, whatever
+the software does. Monitor updates should back up and verify only the regions they rewrite, and
+skip blocks that are already identical.
+

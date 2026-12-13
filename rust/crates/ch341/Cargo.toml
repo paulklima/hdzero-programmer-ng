@@ -8,10 +8,13 @@ publish.workspace = true
 repository.workspace = true
 
 [features]
-default = ["rusb"]
+default = ["rusb", "nusb"]
 # Native USB backend (libusb). Disable for WASM/WebUSB builds.
 rusb = ["dep:rusb"]
+# Native USB backend with queued transfers (faster reads).
+nusb = ["dep:nusb"]
 
 [dependencies]
 rusb = { workspace = true, optional = true }
+nusb = { workspace = true, optional = true }
 thiserror.workspace = true

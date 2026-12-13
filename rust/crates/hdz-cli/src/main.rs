@@ -7,14 +7,25 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
-use ch341::{usb::UsbTransport, Ch341};
+use ch341::{usb::UsbTransport, usb_nusb::NusbTransport, Ch341, Transport};
 use clap::{Args, Parser, Subcommand};
 use hdzero_core::monitor::{self, Field, Monitor, Settings};
 use hdzero_core::{flash, flash_name, select_flash, Detected, FlashSelect, ProbeReport};
 use hdzero_core::{vtx, zipfile};
 use runlog::{errln, out};
 
-type Dev = Ch341<UsbTransport>;
+type Dev = Ch341<Box<dyn Transport>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Backend {
+    /// libusb, one blocking read at a time
+    Rusb,
+    /// pure-Rust nusb with queued reads (default; same speed, no libusb needed)
+    Nusb,
+}
+
+/// USB backend options from the command line (set once in `main`).
+static USB_OPTS: std::sync::OnceLock<(Backend, usize)> = std::sync::OnceLock::new();
 
 /// Default output directory for dumps and logs (relative to the current directory).
 const DEFAULT_OUT: &str = "hdz-dumps";
@@ -39,6 +50,14 @@ struct Cli {
     /// Don't write a run log
     #[arg(long, global = true)]
     no_log: bool,
+
+    /// USB backend
+    #[arg(long, global = true, value_enum, default_value_t = Backend::Nusb)]
+    backend: Backend,
+
+    /// nusb backend: number of USB reads kept queued
+    #[arg(long, global = true, default_value_t = ch341::usb_nusb::DEFAULT_QUEUE, value_name = "N")]
+    usb_queue: usize,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -299,6 +318,17 @@ fn main() -> ExitCode {
         }
     }
 
+    USB_OPTS.set((cli.backend, cli.usb_queue)).ok();
+    runlog::write_line(&format!(
+        "usb backend: {:?}{}",
+        cli.backend,
+        if cli.backend == Backend::Nusb {
+            format!(", queue {}", cli.usb_queue)
+        } else {
+            String::new()
+        }
+    ));
+
     let mut timings = Timings::default();
     let result = match cli.cmd {
         Cmd::Probe { probe } => probe_cmd(cli.verbose, &probe, &mut timings),
@@ -359,7 +389,13 @@ fn main() -> ExitCode {
 }
 
 fn open(verbose: bool) -> anyhow::Result<Dev> {
-    let transport = UsbTransport::open().context("opening CH341")?;
+    let (backend, queue) = *USB_OPTS.get().unwrap_or(&(Backend::Rusb, 0));
+    let transport: Box<dyn Transport> = match backend {
+        Backend::Rusb => Box::new(UsbTransport::open().context("opening CH341 (rusb)")?),
+        Backend::Nusb => {
+            Box::new(NusbTransport::open_with_queue(queue).context("opening CH341 (nusb)")?)
+        }
+    };
     let mut dev = Ch341::new(transport);
     dev.set_trace(verbose);
     dev.set_trace_sink(|line| {
@@ -952,7 +988,7 @@ fn read_with_progress(dev: &mut Dev, label: &str, len: usize) -> anyhow::Result<
     let start = Instant::now();
     let mut last: Option<Instant> = None;
     flash::read(dev, 0, &mut data, |done| {
-        if done == len || last.map_or(true, |t| t.elapsed() >= Duration::from_millis(250)) {
+        if done == len || last.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
             last = Some(Instant::now());
             let secs = start.elapsed().as_secs_f64().max(1e-3);
             eprint!(
