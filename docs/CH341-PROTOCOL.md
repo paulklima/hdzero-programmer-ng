@@ -187,3 +187,16 @@ Reads use the register addresses from `docs/ANALYSIS.md` section 3.
    packing.
 3. Build a minimal libusb probe: send switch0/1/2, read JEDEC IDs `9F` from all three VTX chips,
    and check they match the expected IDs (`0xEF4014` / `0x5E6014` / `0x856014`).
+
+## VTX firmware write (verified on hardware, 2026-12-13)
+
+`hdz flash-vtx` on an HDZero Whoop VTX (W25Q80, `0xEF4014`):
+
+1. Rewrote its own dump with `--force` (identical content): erase, program and verify OK.
+2. Flashed official v1.7.0 `hdzero_whoop.zip` (55,939 bytes, CRC32 `3A168B80`) with target ID
+   `0x54`; it replaced the goggle-flashed image (57,554 bytes, ID `0xFF`). Byte-for-byte readback
+   OK, and the VTX reports v1.7.0 afterwards.
+
+Timing: erase (64 KB block + 4 KB sector) + program + verify of the 68 KiB region take 1.4 s;
+the automatic 1 MiB backup takes 8.6 s at 119 KiB/s.
+

@@ -887,11 +887,12 @@ fn flash_vtx_cmd(
     out!("writing; do not unplug the VTX ...");
     let mut printer = PhasePrinter::default();
     let result = timings.time("write + verify", Some(vtx::REGION_LEN), || {
-        Ok(vtx::write_image(&mut dev, &image, |p, done, total| {
+        let r = vtx::write_image(&mut dev, &image, |p, done, total| {
             printer.update(p, done, total)
-        })?)
+        });
+        eprintln!(); // end the progress line before the timing line
+        Ok(r?)
     });
-    eprintln!();
     if let Err(e) = result {
         errln!(
             "FAILED: {e:#}\nThe VTX is not bricked: it can always be flashed again. Retry, or \
@@ -901,7 +902,7 @@ fn flash_vtx_cmd(
         return Ok(ExitCode::FAILURE);
     }
     out!(
-        "done: VTX firmware written and verified (target ID {}).",
+        "done: VTX firmware written and verified. Target ID: {}",
         target_label(target_id)
     );
     out!(
