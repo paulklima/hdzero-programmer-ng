@@ -17,6 +17,8 @@ anyhow.workspace = true
 ch341 = { path = "../ch341" }
 clap.workspace = true
 crc32fast = "1"
+# Ctrl-C / console-close handling on Linux, macOS and Windows.
+ctrlc = "3"
 # GitHub release downloads: rustls with the ring provider (no OpenSSL, no aws-lc/cmake).
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
