@@ -33,9 +33,12 @@ data as separate bulk transfers works; the library's single-buffer packing is no
 
 Notes from the tests:
 - The Monitor only enumerates on USB when it is **powered on by its own supply**.
-- A whoop VTX on the programmer dongle read `0xFFFFFF` on all chips: no chip answered.
-  Not a VTX power issue: the dongle powers the VTX over the cable. Suspects are the socket/cable
-  orientation (the dongle has two sockets) or VTX boot timing (upstream polls; `hdz probe --wait`).
+- **VTX verified (2026-12-13):** a whoop VTX on the programmer dongle (powered over the cable, no
+  battery) reports `0xEF4014` (W25Q80) at all three mux positions, so the VTX apparently has a single
+  flash and the mux doesn't matter there. That matches upstream's "all three IDs equal" check.
+- A second whoop VTX never answered: the first read gave `0x000000` (data line pulled low), then
+  `0xFFFFFF` on every retry (33 attempts with `--wait 10`). The same setup works with the good
+  unit, so this VTX is faulty (flash, connector or power on the board), not the tool.
 
 ## Transport
 
