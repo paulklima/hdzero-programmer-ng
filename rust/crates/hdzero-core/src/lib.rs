@@ -1,5 +1,7 @@
 //! HDZero device logic on top of a CH341A.
 
+pub mod flash;
+
 use std::time::Duration;
 
 use ch341::{Ch341, Error, Transport};

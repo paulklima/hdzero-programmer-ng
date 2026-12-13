@@ -36,12 +36,55 @@ pub trait Transport {
     fn write(&mut self, data: &[u8]) -> Result<usize, Error>;
     /// Read one bulk transfer into `buf`; returns the number of bytes read.
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error>;
+
+    /// Write `out` (one bulk transfer, possibly many packets) and read replies until `inbuf` is
+    /// full.
+    ///
+    /// The CH341 only buffers a little reply data, so real backends should read *while* the
+    /// write is in flight, like WCH's kernel driver does. This default runs sequentially, which
+    /// is fine for mocks and small transfers.
+    fn write_read(&mut self, out: &[u8], inbuf: &mut [u8]) -> Result<(), Error> {
+        let written = self.write(out)?;
+        if written != out.len() {
+            return Err(Error::ShortWrite {
+                written,
+                expected: out.len(),
+            });
+        }
+        fill_from(|b| self.read(b), inbuf)
+    }
 }
+
+/// Fill `buf` by calling `read` with packet-sized buffers until it is full.
+pub fn fill_from(
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, Error>,
+    buf: &mut [u8],
+) -> Result<(), Error> {
+    let mut got = 0;
+    let mut packet = [0u8; PACKET_LEN];
+    while got < buf.len() {
+        let n = read(&mut packet)?;
+        if n == 0 {
+            return Err(Error::ShortRead {
+                got,
+                expected: buf.len(),
+            });
+        }
+        let take = n.min(buf.len() - got);
+        buf[got..got + take].copy_from_slice(&packet[..take]);
+        got += take;
+    }
+    Ok(())
+}
+
+/// Receives trace lines (`>` = to device, `<` = from device).
+pub type TraceSink = Box<dyn FnMut(&str)>;
 
 /// CH341A protocol on top of a [`Transport`].
 pub struct Ch341<T: Transport> {
     transport: T,
     trace: bool,
+    sink: Option<TraceSink>,
 }
 
 impl<T: Transport> Ch341<T> {
@@ -49,12 +92,25 @@ impl<T: Transport> Ch341<T> {
         Self {
             transport,
             trace: false,
+            sink: None,
         }
     }
 
-    /// Print every packet to stderr (`>` = to device, `<` = from device).
+    /// Trace every packet (`>` = to device, `<` = from device); to stderr unless a sink is set.
     pub fn set_trace(&mut self, on: bool) {
         self.trace = on;
+    }
+
+    /// Send trace lines to `sink` instead of stderr (e.g. console + log file).
+    pub fn set_trace_sink(&mut self, sink: impl FnMut(&str) + 'static) {
+        self.sink = Some(Box::new(sink));
+    }
+
+    fn emit(&mut self, line: &str) {
+        match &mut self.sink {
+            Some(sink) => sink(line),
+            None => eprintln!("{line}"),
+        }
     }
 
     pub fn into_inner(self) -> T {
@@ -63,7 +119,7 @@ impl<T: Transport> Ch341<T> {
 
     fn send(&mut self, data: &[u8]) -> Result<(), Error> {
         if self.trace {
-            eprintln!("> {}", hex(data));
+            self.emit(&format!("> {}", hex(data)));
         }
         let written = self.transport.write(data)?;
         if written != data.len() {
@@ -71,27 +127,6 @@ impl<T: Transport> Ch341<T> {
                 written,
                 expected: data.len(),
             });
-        }
-        Ok(())
-    }
-
-    fn recv_exact(&mut self, buf: &mut [u8]) -> Result<(), Error> {
-        let mut got = 0;
-        let mut packet = [0u8; PACKET_LEN];
-        while got < buf.len() {
-            let n = self.transport.read(&mut packet)?;
-            if n == 0 {
-                return Err(Error::ShortRead {
-                    got,
-                    expected: buf.len(),
-                });
-            }
-            let take = n.min(buf.len() - got);
-            buf[got..got + take].copy_from_slice(&packet[..take]);
-            got += take;
-        }
-        if self.trace {
-            eprintln!("< {}", hex(buf));
         }
         Ok(())
     }
@@ -106,6 +141,13 @@ impl<T: Transport> Ch341<T> {
         self.send(&set_stream_packet(mode))
     }
 
+    /// Release all SPI chip selects. Call once after opening: if a previous run was killed
+    /// mid-transfer, CS is still asserted and the flash chip is still inside the old command
+    /// (e.g. a READ), so the next command would be misread as data.
+    pub fn release_cs(&mut self) -> Result<(), Error> {
+        self.send(&cs_deassert_packet())
+    }
+
     /// Full-duplex SPI transfer on CS0, MSB-first. `buf` is sent and replaced by the bytes read.
     pub fn spi_transfer(&mut self, buf: &mut [u8]) -> Result<(), Error> {
         self.send(&cs_assert_packet())?;
@@ -115,13 +157,28 @@ impl<T: Transport> Ch341<T> {
         data.and(release)
     }
 
+    /// SPI data in batches of up to [`SPI_BATCH_PACKETS`] packets per USB write, the way WCH's
+    /// library does it (one bulk write, then one 31-byte reply per packet).
     fn spi_data(&mut self, buf: &mut [u8]) -> Result<(), Error> {
-        let mut rx = [0u8; SPI_MAX_CHUNK];
-        for chunk in buf.chunks_mut(SPI_MAX_CHUNK) {
-            self.send(&spi_packet(chunk))?;
-            let rx = &mut rx[..chunk.len()];
-            self.recv_exact(rx)?;
-            for (dst, src) in chunk.iter_mut().zip(rx.iter()) {
+        let batch_len = SPI_BATCH_PACKETS * SPI_MAX_CHUNK;
+        let mut out = Vec::with_capacity(SPI_BATCH_PACKETS * PACKET_LEN);
+        let mut rx = vec![0u8; batch_len.min(buf.len())];
+        for batch in buf.chunks_mut(batch_len) {
+            out.clear();
+            // Every packet except the very last one of the transfer is a full 32 bytes, so the
+            // packets stay aligned to the endpoint's packet boundaries.
+            for chunk in batch.chunks(SPI_MAX_CHUNK) {
+                out.extend_from_slice(&spi_packet(chunk));
+            }
+            let rx = &mut rx[..batch.len()];
+            if self.trace {
+                self.emit(&format!("> {}", hex(&out)));
+            }
+            self.transport.write_read(&out, rx)?;
+            if self.trace {
+                self.emit(&format!("< {}", hex(rx)));
+            }
+            for (dst, src) in batch.iter_mut().zip(rx.iter()) {
                 *dst = src.reverse_bits();
             }
         }
@@ -136,11 +193,20 @@ impl<T: Transport> Ch341<T> {
     }
 }
 
+/// Hex dump for traces; long buffers are truncated.
 fn hex(data: &[u8]) -> String {
-    data.iter()
+    const MAX: usize = 40;
+    let shown = data
+        .iter()
+        .take(MAX)
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    if data.len() > MAX {
+        format!("{shown} ... ({} bytes)", data.len())
+    } else {
+        shown
+    }
 }
 
 #[cfg(test)]
@@ -198,9 +264,11 @@ mod tests {
         let mut buf = [0u8; 40];
         dev.spi_transfer(&mut buf).unwrap();
         let mock = dev.into_inner();
-        assert_eq!(mock.writes.len(), 4); // CS, 31-byte packet, 9-byte packet, CS release
-        assert_eq!(mock.writes[1].len(), 32);
-        assert_eq!(mock.writes[2].len(), 10);
+        // CS, one batched write (32-byte packet + 10-byte packet), CS release
+        assert_eq!(mock.writes.len(), 3);
+        assert_eq!(mock.writes[1].len(), 42);
+        assert_eq!(mock.writes[1][0], 0xA8);
+        assert_eq!(mock.writes[1][32], 0xA8);
     }
 
     #[test]

@@ -33,10 +33,28 @@ impl UsbTransport {
         // Detaches e.g. WCH's ch34x_pis if it is bound. Not supported on every platform.
         let _ = handle.set_auto_detach_kernel_driver(true);
         handle.claim_interface(INTERFACE).map_err(map_err)?;
-        Ok(Self {
+        let transport = Self {
             handle,
             timeout: Duration::from_secs(1),
-        })
+        };
+        transport.drain_stale_replies();
+        Ok(transport)
+    }
+
+    /// Discard reply data left in the CH341 by an interrupted previous run (e.g. Ctrl-C during a
+    /// dump). While unread replies are pending, the CH341 stops accepting new commands, and the
+    /// next run times out.
+    fn drain_stale_replies(&self) {
+        let mut buf = [0u8; crate::protocol::PACKET_LEN];
+        for _ in 0..4096 {
+            match self
+                .handle
+                .read_bulk(EP_IN, &mut buf, Duration::from_millis(20))
+            {
+                Ok(n) if n > 0 => continue,
+                _ => break, // timeout / empty: nothing left
+            }
+        }
     }
 
     pub fn set_timeout(&mut self, timeout: Duration) {
@@ -55,6 +73,32 @@ impl Transport for UsbTransport {
         self.handle
             .read_bulk(EP_IN, buf, self.timeout)
             .map_err(map_err)
+    }
+
+    /// Write on a scoped thread while this thread collects the replies, like WCH's kernel driver
+    /// (async write URB, then reads). A blocking write followed by reads could deadlock once the
+    /// CH341's small reply buffer is full.
+    fn write_read(&mut self, out: &[u8], inbuf: &mut [u8]) -> Result<(), Error> {
+        let handle = &self.handle;
+        let timeout = self.timeout;
+        std::thread::scope(|s| {
+            let writer = s.spawn(move || handle.write_bulk(EP_OUT, out, timeout));
+            let read = crate::fill_from(
+                |b| handle.read_bulk(EP_IN, b, timeout).map_err(map_err),
+                inbuf,
+            );
+            let written = writer
+                .join()
+                .expect("USB writer thread panicked")
+                .map_err(map_err)?;
+            if written != out.len() {
+                return Err(Error::ShortWrite {
+                    written,
+                    expected: out.len(),
+                });
+            }
+            read
+        })
     }
 }
 

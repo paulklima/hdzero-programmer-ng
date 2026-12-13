@@ -31,6 +31,24 @@ Monitor. Items still marked ⚠ (I2C packing, other CS indices, Event VRX mux va
 The different ID behind switch0 proves the mux really switches chips. Sending chip select and
 data as separate bulk transfers works; the library's single-buffer packing is not required.
 
+Dump verification (2026-12-13, `hdz dump`, batched SPI with parallel reads, 119 KiB/s):
+- **Monitor runs firmware v1.0.0.** Chip 0 (DM5680, 57,084 B) and chip 1 (FPGA, 907,418 B) are
+  **bit-identical** to the official `HDZero_Monitor.bin` v1.0.0 images. Chip 2 matches the "8339"
+  image in all 7.3 MB except 132 bytes in 4 small regions (`0x55E218`–`0x563C04`), which the monitor
+  evidently writes itself at runtime (settings/calibration). The read path is exact over 8.3 MB.
+- The old fork's `_legacy/dump.bin` is bit-identical to the official v1.7.0 `hdzero_freestyle_v2`
+  firmware (taken from a Freestyle V2).
+- The good whoop VTX's image (ends at `0xE0D2`) matches no GitHub release (all 78 assets checked).
+  Its target-ID byte at `0x10000` is `0xFF` (never written), consistent with goggle flashing.
+- Interrupting a dump (Ctrl-C) left unread replies in the CH341, so the next runs timed out until
+  they were drained. The transport now drains stale replies on open.
+  After that fix the first probe still misread flash 0 as `0xFFFFFF`: the interrupted READ had
+  left CS0 asserted, so the flash took the `9F` ID command as more address bytes. `hdz` now also
+  sends a CS release (`AB B7 20`) right after opening. Verified twice on hardware (2026-12-13):
+  Ctrl-C mid-dump, then `probe` immediately reads all three chips correctly.
+- Speed: one 31-byte reply per USB transfer with blocking libusb reads gives about 3,900 transfers/s
+  (119 KiB/s, 137 s per 16 MiB). Queuing several reads (nusb) should be several times faster.
+
 Notes from the tests:
 - The Monitor only enumerates on USB when it is **powered on by its own supply**.
 - **VTX verified (2026-12-13):** a whoop VTX on the programmer dongle (powered over the cable, no
