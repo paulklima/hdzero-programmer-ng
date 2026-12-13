@@ -105,7 +105,9 @@ files are never overwritten without `--force`.
 
 **Files under `sudo`:** created files and directories are handed back to the calling user. Files
 are always created new (an existing file or symlink is replaced as a directory entry, never written
-through), and `hdz` refuses output directories owned by anyone other than you or root. Run logs
+through). When running as root, `hdz` refuses output directories owned by anyone other than
+you or root (as root without `sudo`, e.g. `su` or `doas`: only root), and that includes the
+firmware cache, which is checked before it is read. Run logs
 never overwrite each other (`-2`, `-3`, ... suffix).
 
 Speed: about **120 KiB/s**, set by the CH341A's ~1 MHz SPI clock (measured; queueing more
@@ -145,12 +147,16 @@ sudo ./rust/target/docker/release/hdz flash-vtx hdzero_whoop.zip --target whoop 
   actually flashes.
 - **Target ID** (byte at `0x10000`): taken from the VTX if it has a known one, otherwise
   `--target` is required (VTXs flashed from goggles have `0xFF`). A VTX with `0xFF` may get any
-  target; any other ID (known or not) is only changed with `--allow-target-change`. Targets: whoop, whoop_lite, race_v1, race_v2, race_v3,
+  known target; any other ID (known or not) is only changed with `--allow-target-change`, and so
+  is writing an ID that isn't in the table (e.g. a typo like `0x45`). Targets: whoop, whoop_lite, race_v1, race_v2, race_v3,
   freestyle_v1, freestyle_v2, foxeer_vtx, eco, aio5, aio15, or a raw ID like `0x54`.
 - **Other flags:** `--allow-unknown-file` accepts a file without the VTX firmware header;
   `--rewrite` writes even if the VTX already has exactly this image.
-- **Accepted dumps:** only `hdz` VTX dumps and backups (68 KiB region or the full 1 MiB); files
-  named `hdzero-monitor-*` or `monitor-backup-*` are refused.
+- **Accepted dumps:** only `hdz` VTX dumps and backups: 64 KiB, the 68 KiB region or the full
+  1 MiB, named `hdzero-vtx-*` or `vtx-backup-*`. Other dump-sized files need
+  `--allow-unknown-file`, because a renamed 1 MiB Monitor chip-0 dump looks just like a VTX dump.
+  Files named `hdzero-monitor-*` or `monitor-backup-*` are always refused.
+- The dry run already reads the status registers, so write protection shows up before `--write`.
 - **Safety:** before writing, the whole chip is backed up to `hdz-dumps/vtx-backup-*.bin`, and
   the backup read must match the first read. The status registers must show no write protection
   (block protect bits, complement bit, and on the W25Q128 the WPS bit),
@@ -160,7 +166,9 @@ sudo ./rust/target/docker/release/hdz flash-vtx hdzero_whoop.zip --target whoop 
   the chip is touched.
 - The header check (`04 00 9A|9E 04`) catches random files, but not a raw Monitor DM5680 image,
   which shares the format. Pick the right file.
-- A failed write does not brick the VTX: flash it again or restore the backup.
+- A failed write does not brick the VTX: flash it again or restore the backup. If the target ID
+  was being changed, the ID byte may already be the new one, so the printed restore command then
+  includes `--allow-target-change`.
 
 ## Flash Monitor firmware
 
@@ -178,8 +186,11 @@ verify. `--rewrite` (old name `--all-blocks`) rewrites everything anyway.
 
 Before writing, every block that will be rewritten is read a second time and must match, and the
 regions read are saved as `hdz-dumps/monitor-backup-*.bin` in the same file format (checked to
-parse back identically), so `hdz flash-monitor <backup> --write` restores them. (If a new image is larger than the
-old one, blocks beyond the old image are not reset by a restore.)
+parse back identically), so `hdz flash-monitor <backup> --write` restores them. Before the first
+erase, every chip that will be written is checked for write protection (also in the dry run), so
+a protected chip can't leave the Monitor half updated. The backup drops trailing `0xFF`: a
+restore doesn't reset blocks beyond the old image, and a chip region that was entirely `0xFF`
+isn't touched by a restore at all.
 
 Note: chip 2 holds a FAT filesystem in which the Monitor keeps a few files it writes at runtime
 (e.g. `…Calibration.bin`). The release image has them blank, so those 1–2 blocks always differ

@@ -183,18 +183,19 @@ pub fn fetch_asset(
         .join(repo_dir)
         .join(&release.tag_name);
     let path = dir.join(&asset.name);
-    if let Ok(cached) = fs::read(&path) {
-        if cached.len() as u64 == asset.size && asset.check_digest(&cached).is_ok() {
-            out!("firmware: {} (cached)", path.display());
-            return Ok(path);
-        }
-    }
+    // Ownership checks first: a cache planted by another user must never be trusted.
     for d in [
         out_dir.join("firmware"),
         out_dir.join("firmware").join(repo_dir),
         dir.clone(),
     ] {
         safefs::ensure_dir(&d).with_context(|| format!("creating {}", d.display()))?;
+    }
+    if let Ok(cached) = fs::read(&path) {
+        if cached.len() as u64 == asset.size && asset.check_digest(&cached).is_ok() {
+            out!("firmware: {} (cached)", path.display());
+            return Ok(path);
+        }
     }
     out!(
         "downloading {repo} {} {} ({} bytes) ...",

@@ -867,8 +867,25 @@ enum VtxInput {
     Dump(Vec<u8>),
 }
 
-fn load_vtx_input(path: &std::path::Path) -> anyhow::Result<VtxInput> {
+/// File name prefixes of VTX dumps/backups written by `hdz`. Other dump-sized files (e.g. a
+/// renamed 1 MiB Monitor chip-0 dump, whose DM5680 image has the VTX header) need
+/// `--allow-unknown-file`.
+const VTX_DUMP_PREFIXES: [&str; 2] = ["hdzero-vtx-", "vtx-backup-"];
+
+fn load_vtx_input(path: &std::path::Path, allow_unknown: bool) -> anyhow::Result<VtxInput> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let dump_name_ok = allow_unknown || VTX_DUMP_PREFIXES.iter().any(|p| name.starts_with(p));
+    let check_dump_name = || -> anyhow::Result<()> {
+        if !dump_name_ok {
+            bail!(
+                "{} has the size of a flash dump, but isn't named like an hdz VTX dump or backup \
+                 ({}*); use --allow-unknown-file if it really is one",
+                path.display(),
+                VTX_DUMP_PREFIXES.join("*, ")
+            );
+        }
+        Ok(())
+    };
     if name.starts_with("hdzero-monitor-") || name.starts_with("monitor-backup-") {
         bail!(
             "{} is a Monitor dump/backup, not VTX firmware",
@@ -898,6 +915,7 @@ fn load_vtx_input(path: &std::path::Path) -> anyhow::Result<VtxInput> {
         vtx::check_size(&data)?;
         Ok(VtxInput::Firmware(data))
     } else if data.len() == vtx::FW_MAX {
+        check_dump_name()?;
         // `hdz dump --length 64k`: the firmware block, erased tail included.
         let fw = data[..vtx::firmware_len(&data)].to_vec();
         out!(
@@ -909,6 +927,7 @@ fn load_vtx_input(path: &std::path::Path) -> anyhow::Result<VtxInput> {
         vtx::check_size(&fw)?;
         Ok(VtxInput::Firmware(fw))
     } else if data.len() == vtx::REGION_LEN || data.len() == VTX_FLASH_LEN {
+        check_dump_name()?;
         let region = data[..vtx::REGION_LEN].to_vec();
         let n = vtx::firmware_len(&region);
         out!(
@@ -976,7 +995,7 @@ fn download_vtx(
         &format!("{}.zip", target.name),
         out_dir,
     )?;
-    load_vtx_input(&path)
+    load_vtx_input(&path, false)
 }
 
 fn releases_cmd(device: &str, all: bool) -> anyhow::Result<ExitCode> {
@@ -1061,6 +1080,14 @@ fn decide_target(
     if target == current {
         return Ok((target, None));
     }
+    if vtx::target_by_id(target).is_none() && !allow_change {
+        return Err(format!(
+            "{} is not a known target (typo?). Known: {}; use --allow-target-change to write \
+             it anyway",
+            target_label(target),
+            target_list()
+        ));
+    }
     if current == 0xFF {
         return Ok((
             target,
@@ -1107,7 +1134,7 @@ fn flash_vtx_cmd(
     // With --version and no --target, the target (and so the asset) is only known after
     // reading the ID byte from the VTX.
     let mut input = match (&opts.file, &opts.version, &requested) {
-        (Some(f), _, _) => Some(load_vtx_input(f)?),
+        (Some(f), _, _) => Some(load_vtx_input(f, opts.allow_unknown_file)?),
         (None, Some(v), Some(t)) => Some(download_vtx(v, t, &opts.out)?),
         (None, Some(_), None) => None,
         (None, None, _) => bail!("give a firmware file or --version"),
@@ -1127,6 +1154,7 @@ fn flash_vtx_cmd(
     let current = timings.time("read current", Some(vtx::REGION_LEN), || {
         read_with_progress(&mut dev, "reading current firmware", vtx::REGION_LEN)
     })?;
+    flash::check_unprotected(&mut dev, flash_id).context("checking write protection")?;
     let cur_len = vtx::firmware_len(&current);
     let cur_id = current[vtx::TARGET_ID_ADDR];
     out!(
@@ -1229,8 +1257,14 @@ fn flash_vtx_cmd(
     if let Err(e) = result {
         errln!(
             "FAILED: {e:#}\nThe VTX is not bricked: it can always be flashed again. Retry, or \
-             restore the backup with:\n  hdz flash-vtx {} --write",
-            backup_path.display()
+             restore the backup with:\n  hdz flash-vtx {} --write{}",
+            backup_path.display(),
+            // The ID byte may already be the new one; restoring the old one is then a change.
+            if target_id != cur_id {
+                " --allow-target-change"
+            } else {
+                ""
+            }
         );
         return Ok(ExitCode::FAILURE);
     }
@@ -1379,6 +1413,15 @@ fn flash_monitor_cmd(
     }
     select_flash(&mut dev, FlashSelect::Release)?;
 
+    // Every chip that will be written must be unprotected before the first erase (otherwise a
+    // protected chip 2 would be found only after chips 0 and 1 were updated).
+    for (i, p) in plans.iter().enumerate() {
+        if !p.blocks.is_empty() {
+            monitor_fw::check_chip_unprotected(&mut dev, p.chip, p.jedec)
+                .with_context(|| format!("chip {i}: checking write protection"))?;
+        }
+    }
+
     let total_blocks: usize = plans.iter().map(|p| p.blocks.len()).sum();
     if total_blocks == 0 {
         out!("the Monitor already has exactly this firmware; nothing to do");
@@ -1404,21 +1447,15 @@ fn flash_monitor_cmd(
             if p.blocks.is_empty() {
                 continue;
             }
-            select_flash(&mut dev, p.chip)?;
-            for &b in &p.blocks {
-                let start = b * flash::BLOCK_SIZE;
-                let end = (start + flash::BLOCK_SIZE).min(p.current.len());
-                let mut again = vec![0u8; end - start];
-                flash::read(&mut dev, start as u32, &mut again, |_| {})?;
-                if again[..] != p.current[start..end] {
-                    bail!(
-                        "chip {i}: two reads of block 0x{start:06X} differ; not writing. Retry; \
-                         if it persists, check power and cable"
-                    );
-                }
+            if let Some(addr) =
+                monitor_fw::first_unstable_block(&mut dev, p.chip, &p.current, &p.blocks)?
+            {
+                bail!(
+                    "chip {i}: two reads of block 0x{addr:06X} differ; not writing. Retry; if it \
+                     persists, check power and cable"
+                );
             }
         }
-        select_flash(&mut dev, FlashSelect::Release)?;
         Ok(())
     })?;
 
@@ -1607,6 +1644,8 @@ mod tests {
             (Some(UNKNOWN), None, UNKNOWN, false, Some(UNKNOWN)),
             // No ID on the VTX: any target, but one must be given.
             (Some(RACE), None, NONE, false, Some(RACE)),
+            (Some(UNKNOWN), None, NONE, false, None), // custom/typo ID: needs the flag
+            (Some(UNKNOWN), None, NONE, true, Some(UNKNOWN)),
             (None, Some(WHOOP), NONE, false, Some(WHOOP)),
             (None, None, NONE, true, None),
             // Known ID, different target: only with --allow-target-change.
@@ -1644,19 +1683,30 @@ mod tests {
             fs::write(&p, data).unwrap();
             p
         };
-        let kind = |p: &std::path::Path| match load_vtx_input(p) {
+        let kind = |p: &std::path::Path| match load_vtx_input(p, false) {
             Ok(VtxInput::Firmware(_)) => "fw",
             Ok(VtxInput::Dump(_)) => "dump",
             Err(_) => "refused",
         };
         assert_eq!(kind(&write("raw.bin", &fw[..1000])), "fw");
-        assert_eq!(kind(&write("fw64k.bin", &fw)), "fw");
+        assert_eq!(kind(&write("hdzero-vtx-chip0-EF4014.bin", &fw)), "fw");
         let mut region = fw.clone();
         region.resize(vtx::REGION_LEN, 0xFF);
-        assert_eq!(kind(&write("region.bin", &region)), "dump");
+        assert_eq!(kind(&write("vtx-backup-region.bin", &region)), "dump");
         let mut full = region.clone();
         full.resize(VTX_FLASH_LEN, 0xFF);
-        assert_eq!(kind(&write("full.bin", &full)), "dump");
+        assert_eq!(
+            kind(&write("vtx-backup-20261213-1-EF4014.bin", &full)),
+            "dump"
+        );
+        // Dump-sized files with other names: refused unless --allow-unknown-file.
+        let renamed = write("backup.bin", &full);
+        assert_eq!(kind(&renamed), "refused");
+        assert!(matches!(
+            load_vtx_input(&renamed, true),
+            Ok(VtxInput::Dump(_))
+        ));
+        assert_eq!(kind(&write("fw64k.bin", &fw)), "refused");
         // A 16 MiB Monitor chip or other odd sizes are not VTX dumps.
         full.resize(2 * VTX_FLASH_LEN, 0xFF);
         assert_eq!(kind(&write("big.bin", &full)), "refused");
@@ -1674,6 +1724,45 @@ mod tests {
             "refused"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vtx_dump_size_matches_every_vtx_flash() {
+        for id in hdzero_core::VTX_FLASH_IDS {
+            assert_eq!(
+                flash::capacity_from_jedec(id),
+                Some(VTX_FLASH_LEN),
+                "{id:06X}"
+            );
+        }
+    }
+
+    /// Records every bulk OUT transfer.
+    struct Recorder(std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>);
+
+    impl Transport for Recorder {
+        fn write(&mut self, data: &[u8]) -> Result<usize, ch341::Error> {
+            self.0.borrow_mut().push(data.to_vec());
+            Ok(data.len())
+        }
+        fn read(&mut self, _buf: &mut [u8]) -> Result<usize, ch341::Error> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn dropping_the_session_releases_the_mux() {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let fail_midway = || -> anyhow::Result<()> {
+            let mut dev = Session(Ch341::new(Box::new(Recorder(log.clone()))));
+            select_flash(&mut dev, FlashSelect::Chip0)?;
+            bail!("simulated error with chip 0 selected");
+        };
+        assert!(fail_midway().is_err());
+        let log = log.borrow();
+        let is_mux = |p: &Vec<u8>, v: u8| p.len() > 3 && p[..3] == [0xA1, 0x6A, 0x03] && p[3] == v;
+        assert!(is_mux(&log[0], 0x43), "{log:02X?}");
+        assert!(is_mux(log.last().unwrap(), 0xC2), "{log:02X?}");
     }
 
     #[test]

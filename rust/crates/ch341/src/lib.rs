@@ -86,6 +86,8 @@ impl<T: Transport + ?Sized> Transport for Box<T> {
 ///
 /// A packet carrying more bytes than are still needed means the stream is out of sync (every
 /// CH341 reply is exactly as long as the request), so that is an error instead of being dropped.
+/// This only catches some desyncs: a stale full packet in the middle of a batch looks valid. The
+/// real protection is `Transport::resync` after every failed transfer (plus verify-after-write).
 pub fn fill_from(
     mut read: impl FnMut(&mut [u8]) -> Result<usize, Error>,
     buf: &mut [u8],

@@ -2,7 +2,8 @@
 //! that may be shared, so:
 //! - never follow a symlink when creating or replacing a file (`create_new`; replacing removes
 //!   the old directory entry first instead of writing through it),
-//! - refuse output directories owned by anyone other than root or the calling user,
+//! - when running as root, refuse output directories owned by anyone other than root or the
+//!   calling user (`SUDO_UID`; without it, e.g. `su`/`doas`, only root),
 //! - hand created files and directories back to the calling user (`SUDO_UID`/`SUDO_GID`).
 
 use std::fs::{self, File, OpenOptions};
@@ -35,9 +36,21 @@ fn give_dir(dir: &Path) {
     let _ = dir;
 }
 
-/// Whether a directory owner is acceptable: root or the calling user (or anyone, without sudo).
-fn owner_ok(owner: u32, sudo_uid: Option<u32>) -> bool {
-    match sudo_uid {
+/// The user (besides root) whose directories we may write into, or `None` if any owner is fine
+/// (not running as root: the kernel's permission checks protect us then).
+#[cfg(unix)]
+fn trusted_user() -> Option<u32> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if euid != 0 {
+        return None;
+    }
+    Some(sudo_ids().map_or(0, |(uid, _)| uid))
+}
+
+/// Whether a directory owner is acceptable: root or the trusted user.
+fn owner_ok(owner: u32, trusted: Option<u32>) -> bool {
+    match trusted {
         None => true,
         Some(uid) => owner == 0 || owner == uid,
     }
@@ -46,10 +59,10 @@ fn owner_ok(owner: u32, sudo_uid: Option<u32>) -> bool {
 #[cfg(unix)]
 fn check_owner(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
-    let sudo_uid = sudo_ids().map(|(u, _)| u);
+    let trusted = trusted_user();
     // Check both the entry itself (a symlink?) and what it points to.
     for meta in [fs::symlink_metadata(dir)?, fs::metadata(dir)?] {
-        if !owner_ok(meta.uid(), sudo_uid) {
+        if !owner_ok(meta.uid(), trusted) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -168,12 +181,14 @@ mod tests {
 
     #[test]
     fn owner_decisions() {
-        // (owner, sudo uid, ok)
+        // (owner, trusted user, ok). None = not root; Some(0) = root without sudo (su, doas).
         let table = [
             (1000, None, true),
             (0, Some(1000), true),
             (1000, Some(1000), true),
             (1001, Some(1000), false),
+            (0, Some(0), true),
+            (1000, Some(0), false),
         ];
         for (owner, sudo, ok) in table {
             assert_eq!(owner_ok(owner, sudo), ok, "owner {owner} sudo {sudo:?}");

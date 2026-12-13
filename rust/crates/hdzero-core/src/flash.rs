@@ -611,6 +611,9 @@ mod tests {
             (0x00, 0xFF, 0xFF, 0xEF4018, false), // registers not implemented
             (0x00, 0x00, 0x04, 0xEF4018, true),  // WPS on W25Q128
             (0x00, 0x00, 0x04, 0xEF4014, false), // SR3 not checked on W25Q80
+            (0xFF, 0xFF, 0xFF, 0xEF4014, true),  // floating MISO: BP bits set, refused
+            (0x00, 0xFF, 0x04, 0xEF4018, true),  // SR2 unimplemented does not exempt WPS
+            (0x00, 0x40, 0xFF, 0xEF4018, true),  // CMP alone, SR3 unimplemented
         ];
         for (sr1, sr2, sr3, jedec, protected) in cases {
             let mut sim = SimFlash::new(1 << 20, jedec);
