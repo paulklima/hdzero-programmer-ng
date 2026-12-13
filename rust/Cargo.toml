@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/ch341", "crates/hdzero-core", "crates/hdz-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+publish = false
+repository = "https://github.com/paulklima/hdzero-programmer-ng"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+# "vendored" builds libusb from source, so release binaries don't need libusb installed.
+rusb = { version = "0.9", features = ["vendored"] }
+thiserror = "2"

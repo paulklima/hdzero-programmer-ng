@@ -1,22 +1,77 @@
-# Rust tool (planned)
+# Rust tool
 
-Native reimplementation of the HDZero Programmer as a single static binary (CLI first, then GUI),
-released as GitHub binaries for Linux (x86_64/aarch64), Windows and macOS.
+Native reimplementation of the HDZero Programmer as a single binary, `hdz`. It talks to the CH341A
+directly over USB (libusb), with **no WCH kernel module or vendor library**.
 
-Planned cargo workspace:
+**Status:** first milestone, a read-only `probe`. **Verified on hardware (2026-12-13):** the
+decoded mux, chip-select and SPI work against an HDZero Monitor, with no WCH driver. The protocol is in [`docs/CH341-PROTOCOL.md`](../docs/CH341-PROTOCOL.md).
+
+## Workspace
 
 | Crate | Purpose |
 |---|---|
-| `ch341` | CH341A USB protocol (SPI stream, I2C, output pins) over a `Transport` trait; native backend via `nusb`; **no WCH kernel module or vendor library** |
-| `hdzero-core` | Device logic: VTX / Monitor / Event VRX flashing with real read-back verification, Monitor settings + heartbeat, Radio (serial + `espflash` + XMODEM), firmware release handling |
-| `hdzero-cli` | `clap` CLI: `detect`, `dump`, `flash`, `verify`, `monitor set …` |
-| `hdzero-gui` | `egui`/`eframe` GUI |
-| `hdzero-wasm` | WebUSB transport for the [web flasher](../web/) |
+| `crates/ch341` | CH341A protocol (SetOutput mux, SPI with CS, SetStream) over a `Transport` trait; native backend `usb` (rusb/libusb, vendored) |
+| `crates/hdzero-core` | HDZero logic: flash mux, known flash IDs, `probe` (later: flash/verify, Monitor, Event VRX, Radio) |
+| `crates/hdz-cli` | the `hdz` binary |
 
-Design rule: a single device thread (actor) owns the USB handle; all frontends talk to it through
-commands and events. That makes the concurrent device access, which is the main instability in the
-Python tool, impossible.
+Planned: `hdzero-gui` (egui) and a WebUSB `Transport` for the [web flasher](../web/).
 
-**First task:** capture the USB traffic of `CH341SetOutput` (the flash-chip select, values
-`0x4300`/`0x8300`/`0xC800`/`0xC200`) with `usbmon` on real hardware. No open, hardware-verified
-implementation of it exists yet. See [`docs/ANALYSIS.md`](../docs/ANALYSIS.md), sections 5 and 10.
+Design rule: one thread owns the USB handle; frontends send it commands. That makes concurrent
+device access, the main instability in the Python tool, impossible.
+
+## Get the binary
+
+- **Without a Rust toolchain:** every push builds Linux, Windows and macOS binaries. Download
+  `hdz-<os>` from the run's *Artifacts* in the repo's Actions tab ("Rust" workflow).
+- **Build in a Docker container** (only Docker needed; runs at `nice 10`), from the repo root:
+  ```bash
+  make build      # → rust/target/docker/release/hdz
+  make check      # fmt check + clippy + tests, same as CI
+  make help       # all targets; NICE=n changes the priority
+  ```
+- **Build natively:** `cd rust && cargo build --release -p hdz-cli` (needs Rust and a C compiler,
+  because libusb is built from source).
+
+## Linux setup (one time)
+
+```bash
+sudo cp rust/udev/99-hdzero-ch341.rules /etc/udev/rules.d/
+sudo udevadm control --reload && sudo udevadm trigger
+sudo rmmod ch34x_pis 2>/dev/null   # WCH's module from the old setup would claim the device
+```
+Then re-plug the adapter. Windows needs the WinUSB driver for the CH341 (e.g. via Zadig); macOS
+needs nothing.
+
+## Probe (read-only, safe)
+
+Use a USB **data** cable; charge-only cables show nothing in `lsusb`.
+
+- **VTX:** programmer dongle → VTX via the supplied cable. The dongle is powered over USB and
+  (like goggle flashing over the 6-pin cable) powers the VTX, so **no battery** is needed. The
+  dongle has **two update sockets** for different VTX families; use the one that fits your VTX's
+  cable.
+- **Monitor:** USB-C directly; it has a built-in CH341 (verified). It only shows up on USB
+  (`1a86:5512`) when it is **switched on with its own power supply**.
+
+Then:
+
+```bash
+./hdz probe              # add -v to print every USB packet
+./hdz probe --wait 10    # keep probing up to 10 s (like upstream's VTX polling)
+```
+
+Expected for a VTX:
+```
+flash 0: 0xEF4014  Winbond W25Q80 (8 Mbit)
+flash 1: 0xEF4014  Winbond W25Q80 (8 Mbit)
+flash 2: 0xEF4014  Winbond W25Q80 (8 Mbit)
+result: HDZero VTX (all three chips report 0xEF4014)
+```
+
+Exit code: 0 = known device, 2 = no known device, 1 = error.
+
+Interpreting the result:
+- **Three matching known IDs:** the mux packet and the SPI path are verified.
+- **`0xFFFFFF` or `0x000000` everywhere:** SPI is not working (CS, bit order, wiring or power).
+  Run with `-v` and compare with a `usbmon` capture of the official tool.
+- **Different IDs per chip:** the mux selects, but not as upstream expects. Report the output.

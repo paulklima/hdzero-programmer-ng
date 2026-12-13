@@ -1,0 +1,222 @@
+//! CH341A (USB `1a86:5512`, EPP/MEM/I2C mode) driver without WCH's kernel module or library.
+//!
+//! The protocol layer is transport-agnostic ([`Transport`]); the native backend lives in
+//! [`usb`] (feature `rusb`). A WebUSB backend can implement the same trait.
+
+pub mod protocol;
+#[cfg(feature = "rusb")]
+pub mod usb;
+
+use protocol::*;
+
+pub const VID: u16 = 0x1a86;
+pub const PID: u16 = 0x5512;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("CH341 not found (USB {vid:04x}:{pid:04x}); is the adapter plugged in?")]
+    NotFound { vid: u16, pid: u16 },
+    #[error("permission denied opening the CH341; install the udev rule (see rust/README.md)")]
+    PermissionDenied,
+    #[error("CH341 is busy (claimed by another driver/program); unload ch34x_pis: `sudo rmmod ch34x_pis`")]
+    Busy,
+    #[error("USB transfer timed out")]
+    Timeout,
+    #[error("short write: wrote {written} of {expected} bytes")]
+    ShortWrite { written: usize, expected: usize },
+    #[error("short read: got {got} of {expected} bytes")]
+    ShortRead { got: usize, expected: usize },
+    #[error("transport error: {0}")]
+    Transport(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// Raw bulk transport to a CH341A (bulk OUT `0x02`, bulk IN `0x82`).
+pub trait Transport {
+    /// Write one bulk transfer; returns the number of bytes written.
+    fn write(&mut self, data: &[u8]) -> Result<usize, Error>;
+    /// Read one bulk transfer into `buf`; returns the number of bytes read.
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error>;
+}
+
+/// CH341A protocol on top of a [`Transport`].
+pub struct Ch341<T: Transport> {
+    transport: T,
+    trace: bool,
+}
+
+impl<T: Transport> Ch341<T> {
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            trace: false,
+        }
+    }
+
+    /// Print every packet to stderr (`>` = to device, `<` = from device).
+    pub fn set_trace(&mut self, on: bool) {
+        self.trace = on;
+    }
+
+    pub fn into_inner(self) -> T {
+        self.transport
+    }
+
+    fn send(&mut self, data: &[u8]) -> Result<(), Error> {
+        if self.trace {
+            eprintln!("> {}", hex(data));
+        }
+        let written = self.transport.write(data)?;
+        if written != data.len() {
+            return Err(Error::ShortWrite {
+                written,
+                expected: data.len(),
+            });
+        }
+        Ok(())
+    }
+
+    fn recv_exact(&mut self, buf: &mut [u8]) -> Result<(), Error> {
+        let mut got = 0;
+        let mut packet = [0u8; PACKET_LEN];
+        while got < buf.len() {
+            let n = self.transport.read(&mut packet)?;
+            if n == 0 {
+                return Err(Error::ShortRead {
+                    got,
+                    expected: buf.len(),
+                });
+            }
+            let take = n.min(buf.len() - got);
+            buf[got..got + take].copy_from_slice(&packet[..take]);
+            got += take;
+        }
+        if self.trace {
+            eprintln!("< {}", hex(buf));
+        }
+        Ok(())
+    }
+
+    /// `CH341SetOutput`: set direction and level of the GPIO/data pins.
+    pub fn set_output(&mut self, enable: u8, dir: u32, data: u32) -> Result<(), Error> {
+        self.send(&set_output_packet(enable, dir, data))
+    }
+
+    /// `CH341SetStream`: I2C speed (low bits of `mode`).
+    pub fn set_stream(&mut self, mode: u8) -> Result<(), Error> {
+        self.send(&set_stream_packet(mode))
+    }
+
+    /// Full-duplex SPI transfer on CS0, MSB-first. `buf` is sent and replaced by the bytes read.
+    pub fn spi_transfer(&mut self, buf: &mut [u8]) -> Result<(), Error> {
+        self.send(&cs_assert_packet())?;
+        let data = self.spi_data(buf);
+        // Always try to release CS, even if the transfer failed.
+        let release = self.send(&cs_deassert_packet());
+        data.and(release)
+    }
+
+    fn spi_data(&mut self, buf: &mut [u8]) -> Result<(), Error> {
+        let mut rx = [0u8; SPI_MAX_CHUNK];
+        for chunk in buf.chunks_mut(SPI_MAX_CHUNK) {
+            self.send(&spi_packet(chunk))?;
+            let rx = &mut rx[..chunk.len()];
+            self.recv_exact(rx)?;
+            for (dst, src) in chunk.iter_mut().zip(rx.iter()) {
+                *dst = src.reverse_bits();
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the 24-bit JEDEC ID (`0x9F`) of the currently selected SPI flash.
+    pub fn flash_read_jedec_id(&mut self) -> Result<u32, Error> {
+        let mut buf = [0x9F, 0x00, 0x00, 0x00];
+        self.spi_transfer(&mut buf)?;
+        Ok(u32::from_be_bytes([0, buf[1], buf[2], buf[3]]))
+    }
+}
+
+fn hex(data: &[u8]) -> String {
+    data.iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct Mock {
+        writes: Vec<Vec<u8>>,
+        reads: VecDeque<Vec<u8>>,
+    }
+
+    impl Transport for Mock {
+        fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
+            self.writes.push(data.to_vec());
+            Ok(data.len())
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+            let Some(r) = self.reads.pop_front() else {
+                return Ok(0);
+            };
+            buf[..r.len()].copy_from_slice(&r);
+            Ok(r.len())
+        }
+    }
+
+    fn wire(bytes: &[u8]) -> Vec<u8> {
+        bytes.iter().map(|b| b.reverse_bits()).collect()
+    }
+
+    #[test]
+    fn jedec_id_round_trip() {
+        let mut mock = Mock::default();
+        mock.reads.push_back(wire(&[0xFF, 0xEF, 0x40, 0x14]));
+        let mut dev = Ch341::new(mock);
+        assert_eq!(dev.flash_read_jedec_id().unwrap(), 0xEF4014);
+        let mock = dev.into_inner();
+        assert_eq!(
+            mock.writes,
+            vec![
+                vec![0xAB, 0xB6, 0x7F, 0x20],
+                vec![0xA8, 0xF9, 0x00, 0x00, 0x00],
+                vec![0xAB, 0xB7, 0x20],
+            ]
+        );
+    }
+
+    #[test]
+    fn spi_transfer_chunks_at_31_bytes() {
+        let mut mock = Mock::default();
+        mock.reads.push_back(vec![0u8; 31]);
+        mock.reads.push_back(vec![0u8; 9]);
+        let mut dev = Ch341::new(mock);
+        let mut buf = [0u8; 40];
+        dev.spi_transfer(&mut buf).unwrap();
+        let mock = dev.into_inner();
+        assert_eq!(mock.writes.len(), 4); // CS, 31-byte packet, 9-byte packet, CS release
+        assert_eq!(mock.writes[1].len(), 32);
+        assert_eq!(mock.writes[2].len(), 10);
+    }
+
+    #[test]
+    fn missing_reply_is_an_error_and_cs_is_released() {
+        let mut dev = Ch341::new(Mock::default());
+        let err = dev.flash_read_jedec_id().unwrap_err();
+        assert!(matches!(
+            err,
+            Error::ShortRead {
+                got: 0,
+                expected: 4
+            }
+        ));
+        assert_eq!(
+            dev.into_inner().writes.last().unwrap(),
+            &vec![0xAB, 0xB7, 0x20]
+        );
+    }
+}
