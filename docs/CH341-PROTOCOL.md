@@ -210,6 +210,25 @@ directly and got the expected IDs (see "Hardware verification log" above); I2C w
 Timing: erase (64 KB block + 4 KB sector) + program + verify of the 68 KiB region take 1.4 s;
 the automatic 1 MiB backup takes 8.6 s at 119 KiB/s.
 
+## Measured values
+
+The single source for numbers quoted in READMEs and code comments (DoD rule 6). Each row names
+the run log in `hdz-dumps/logs/` (local, not in git) it comes from. Estimates are marked.
+
+| Value | Number | Source |
+|---|---|---|
+| Flash read speed (both backends, any queue depth) | 119–120 KiB/s | every dump/flash log, e.g. `2026-12-13T19-08-20Z-flash-vtx.log` |
+| VTX full backup (1 MiB) | 8.6 s | `2026-12-13T19-08-20Z-flash-vtx.log` |
+| VTX write + verify (68 KiB region) | 1.36 s | `2026-12-13T19-08-20Z-flash-vtx.log` |
+| Monitor read of all update regions (64 KiB + 896 KiB + 7.0 MiB) | 68 s | `2026-12-13T19-10-04Z-flash-monitor.log` |
+| Monitor write + verify rate | 40 KiB/s | `2026-12-13T16-53-36Z-flash-monitor.log` (chip 1: 896 KiB in 22.1 s) |
+| Monitor update v1.0.0 → v1.2.1 (17 blocks) | 26.7 s write + verify | same log (1.4 + 22.1 + 3.2 s) |
+| Monitor `--rewrite` (all ~127 blocks) | about 3.4 min | **estimate**: 127 × 64 KiB at 40 KiB/s |
+| Monitor settings readback after a write | 2.6 s | `2026-12-13T13-29-26Z-monitor.log` |
+| Ctrl-C to stop, outside a write | 0.08–0.23 s measured; at most about 0.5 s (one 64 KiB read chunk) | `2026-12-13T19-08-05Z-dump.log`, `2026-12-13T19-08-37Z-flash-vtx.log` |
+| Monitor write + verify per chip | logged as `time: chip N write+verify` (since 2026-12-13 evening; older logs: per-chip timing entries) | flash-monitor logs |
+| glibc needed by the Linux release build | 2.34 | `objdump -T` on the Docker build, 2026-12-13 |
+
 ## Read speed is limited by the CH341A itself (measured 2026-12-13)
 
 Same VTX, 1 MiB `--verify` dumps: rusb (one blocking read at a time) 8.59 s, nusb with 32 queued

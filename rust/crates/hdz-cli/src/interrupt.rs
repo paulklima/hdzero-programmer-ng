@@ -6,7 +6,7 @@
 //!   retries, heartbeats), so the normal error path runs and the `Session` guard releases the
 //!   mux; the exit code is 130. A second Ctrl-C quits at once.
 //! - during a flash write (erase + program + verify), Ctrl-C lets the write finish (VTX about
-//!   1.4 s; Monitor about 30 s for a typical update, up to about 3.4 min with `--rewrite`) and
+//!   1.4 s; Monitor about 27 s for a typical update, up to about 3.4 min with `--rewrite`) and
 //!   `hdz` stops right after it. A third Ctrl-C quits at once anyway.
 
 use std::fmt;

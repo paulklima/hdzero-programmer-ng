@@ -122,7 +122,7 @@ With `--wait`, opening the adapter is retried too, so you can start `hdz` before
   with 130. Reads are checked about every half second; a running download only stops when it
   ends or times out (after 5 min at most). A second Ctrl-C quits at once.
 - During a flash write (erase, program, verify) it lets the write finish and stops right after
-  it. Measured: about 1.4 s for the VTX, about 30 s for a typical Monitor update (17 blocks);
+  it. Measured: about 1.4 s for the VTX, about 27 s for a typical Monitor update (17 blocks);
   `flash-monitor --rewrite` (all ~127 blocks) takes about 3.4 min. `hdz` prints the expected
   time when the write starts.
 - Ctrl-C during the backup read stops before anything is written.

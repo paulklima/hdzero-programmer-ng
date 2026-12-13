@@ -1,0 +1,32 @@
+#!/bin/sh
+# Process checks from retro 2 (enabled with: git config core.hooksPath .githooks).
+#  1. Commits touching a flash write path need a "Deviations from upstream:" section (or
+#     "Deviations from upstream: none").
+#  2. Commits that add, change or remove a CLI flag, a default or a constant must also touch a
+#     .md file outside docs/reviews and docs/retros, unless the message has a line
+#     "Docs: unchanged (<reason>)".
+# Merges are skipped (their commits were checked). Limitation: `git commit --amend -m` without
+# newly staged changes is not checked.
+msg="$1"
+[ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ] && exit 0
+staged=$(git diff --cached --name-only)
+
+write_path='^rust/crates/(hdzero-core/src/(flash|vtx|monitor_fw|lib)\.rs|hdz-cli/src/main\.rs|ch341/)'
+if echo "$staged" | grep -qE "$write_path"; then
+    if ! grep -q '^Deviations from upstream' "$msg"; then
+        echo "commit-msg: write-path file changed; add a 'Deviations from upstream:' section" >&2
+        echo "            (or 'Deviations from upstream: none')." >&2
+        exit 1
+    fi
+fi
+
+if git diff --cached -U0 -- 'rust/*.rs' \
+    | grep -qE '^[+-][^+-].*(#\[arg\(|default_value|\bconst [A-Z][A-Z0-9_]*:)'; then
+    docs=$(echo "$staged" | grep '\.md$' | grep -vE '^docs/(reviews|retros)/')
+    if [ -z "$docs" ] && ! grep -q '^Docs: unchanged' "$msg"; then
+        echo "commit-msg: a CLI flag, default or constant changed but no doc (.md) is staged;" >&2
+        echo "            update the docs, or add 'Docs: unchanged (<reason>)'." >&2
+        exit 1
+    fi
+fi
+exit 0

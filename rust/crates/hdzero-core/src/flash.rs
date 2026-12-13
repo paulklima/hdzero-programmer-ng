@@ -338,6 +338,9 @@ pub(crate) mod sim {
         pub sr3: u8,
         /// Last mux value written with `A1 6A` (data byte, e.g. 0x43 chip 0, 0xC2 released).
         pub mux: Option<u8>,
+        /// Status register 1 reports these block-protect bits while this mux value is selected
+        /// (models "only chip 2 is protected" although the sim is one shared chip).
+        pub protected_when_mux: Option<(u8, u8)>,
         txn: Option<Vec<u8>>,
         pending: VecDeque<u8>,
         busy_left: u32,
@@ -355,6 +358,7 @@ pub(crate) mod sim {
                 sr2: 0x00,
                 sr3: 0x00,
                 mux: None,
+                protected_when_mux: None,
                 txn: None,
                 pending: VecDeque::new(),
                 busy_left: 0,
@@ -372,7 +376,11 @@ pub(crate) mod sim {
                     } else {
                         0
                     };
-                    self.status | busy
+                    let protect = match self.protected_when_mux {
+                        Some((mux, bits)) if self.mux == Some(mux) => bits,
+                        _ => 0,
+                    };
+                    self.status | protect | busy
                 }
                 CMD_READ_STATUS2 if i >= 1 => self.sr2,
                 CMD_READ_STATUS3 if i >= 1 => self.sr3,
