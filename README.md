@@ -3,13 +3,13 @@
 **Unofficial**, community-maintained fork of the official
 [HDZero Programmer](https://github.com/hd-zero/hdzero-programmer). It flashes firmware onto HDZero
 VTX, Monitor, Event VRX and HDZero Radio. Goal: a tool that works reliably on **Linux, macOS and
-Windows**, in three variants:
+Windows**:
 
 | Variant | Location | Status |
 |---|---|---|
-| Python tool (official code + fixes) | repo root | in progress: currently identical to official v2.1.0 (Windows only) |
-| Rust CLI / GUI (binary releases) | [`rust/`](rust/) | planned |
+| Rust CLI `hdz` (binary releases planned) | [`rust/`](rust/) | VTX and Monitor: probe, dump, firmware update (with backup and verify), Monitor settings, official firmware download; verified on hardware. Event VRX and Radio not yet. |
 | Web flasher (WebUSB / Web Serial, nothing to install) | [`web/`](web/) | planned |
+| Official Python tool | repo root | kept **unchanged** from upstream (Windows only), so upstream merges stay trivial; no fork-specific changes are planned |
 
 Background, device protocols and the full plan: [`docs/ANALYSIS.md`](docs/ANALYSIS.md).
 
@@ -26,8 +26,10 @@ Background, device protocols and the full plan: [`docs/ANALYSIS.md`](docs/ANALYS
 ## License
 
 The upstream Python code has **no license file**; it is used here under GitHub's fork terms, and
-its copyright stays with the original authors. New code in `rust/` and `web/` will be licensed
-separately (to be decided; likely MIT OR Apache-2.0).
+its copyright stays with the original authors. There is deliberately no root `LICENSE`.
+
+New code in `rust/` and `web/` is licensed under the **GNU General Public License v3.0 or later**
+(see [`rust/LICENSE`](rust/LICENSE)).
 
 ---
 

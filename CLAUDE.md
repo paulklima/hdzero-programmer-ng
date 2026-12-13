@@ -11,7 +11,7 @@ the HDZero Radio (USB serial: AT commands, XMODEM, esptool).
 
 | Path | Content |
 |---|---|
-| repo root | Python/tkinter tool: official upstream code + our fixes |
+| repo root | Python/tkinter tool: official upstream code, kept **unchanged** (decided 2026-12-13) |
 | `rust/` | Rust workspace (`ch341`, `hdzero-core`, `hdz` CLI); see `rust/README.md` |
 | `web/` | planned WebUSB / Web Serial flasher (Rust core via WASM) |
 | `docs/ANALYSIS.md` | **read first**: device protocols, upstream bugs, fork landscape, Rust/web evaluation |
@@ -33,20 +33,23 @@ bundle of its history. Use it as a reference only; never copy code from it into 
 
 - Remote `upstream` = hd-zero/hdzero-programmer. **Merge** `upstream/main` (via `develop`, see
   above); never rebase or rewrite upstream history.
-- Keep the diff in upstream's Python files small so merges stay easy. Prefer new modules and
-  minimal hooks over restructuring upstream files.
+- The Python track is dropped (decided 2026-12-13): don't change upstream's Python files at all, so
+  merges stay trivial. All new work goes into `rust/` and `web/`. Upstream's Python stays the
+  behavioural reference.
 - The FiorixF1 fork is deliberately **not** a base. Its ideas (Linux support, CRC-based detect)
   are rewritten, not copied: neither repo has a license.
 - `.github/workflows/upstream-watch.yml` opens `upstream-sync` issues for new upstream commits and
   releases. Device-support changes (flash IDs, products, firmware URLs/formats) must also be
   carried over to `rust/` and `web/`.
-- Release tags: `py-v…` (Python), `rs-v…` (Rust). Upstream's own tags (`v1.0.2`, `v2.1.0`) are kept
+- Release tags: `rs-v…` (Rust; later web). Upstream's own tags (`v1.0.2`, `v2.1.0`) are kept
   as they are.
 
 ## Licensing
 
 The upstream Python code has no license file. Don't add a root `LICENSE` that would claim to
-license it. New code in `rust/` and `web/` gets its own license (not decided yet).
+license it. New code in `rust/` and `web/` is **GPL-3.0-or-later** (decided 2026-12-13;
+`rust/LICENSE`, `license` field in `rust/Cargo.toml`). Dependencies must be GPL-3.0-compatible
+(MIT, Apache-2.0, BSD, ISC, LGPL, MPL-2.0 are fine).
 
 ## Building the Rust tool
 

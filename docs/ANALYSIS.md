@@ -11,7 +11,9 @@ device repos in the `hd-zero` GitHub org.
 This repo, `hdzero-programmer-ng`, is a GitHub fork of official `hd-zero/hdzero-programmer`,
 organised as a monorepo:
 
-1. **Python tool (repo root):** official upstream code, made clean, working and cross-platform.
+1. **Python tool (repo root):** *Dropped on 2026-12-13:* upstream's Python stays unchanged (merges
+   stay trivial); Linux/macOS users get the Rust binary. Original plan: official upstream code,
+   made clean, working and cross-platform.
    Upstream is merged in regularly. The FiorixF1 fork is **not** used as a base. Useful ideas
    (Linux support, CRC-based "Detect VTX") get rewritten rather than copied, because neither
    repo has a license.
