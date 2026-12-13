@@ -2,8 +2,13 @@
 """Write THIRD-PARTY-LICENSES for the `hdz` binary from `cargo metadata`.
 
 Lists every crate that is compiled into (or used to build) the binary: name, version, license
-expression and repository. Dev-dependencies are left out. With `--target` only the crates for that
-platform are listed (`cargo metadata --filter-platform`).
+expression and repository, followed by the full text of every license/notice file shipped in
+those crates (identical texts are printed once, with the list of crates they belong to), and the
+LGPL text of the vendored libusb. Fails if a listed crate has no license file, so a release
+can't silently ship without one. Dev-dependencies are left out. With `--target` only the crates
+for that platform are listed (`cargo metadata --filter-platform`).
+
+The crate sources must be present (they are after a build, or after `cargo fetch`).
 
     python3 scripts/third-party-licenses.py --target x86_64-unknown-linux-gnu -o THIRD-PARTY-LICENSES
     cargo metadata --format-version 1 --locked > m.json && python3 scripts/third-party-licenses.py --metadata m.json
@@ -12,7 +17,9 @@ Standard library only.
 """
 
 import argparse
+import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -27,6 +34,27 @@ statically into this binary. libusb is licensed under the GNU Lesser General Pub
 version 2.1 or later (LGPL-2.1-or-later). Its complete source code is included in the
 libusb1-sys crate (https://crates.io/crates/libusb1-sys), at the version listed below.
 """
+
+
+LICENSE_FILE = re.compile(r"^(licen[cs]e|copying|notice|copyright|unlicense|authors)", re.I)
+
+
+def license_files(pkg: dict) -> list:
+    """Top-level license/notice files of a crate, plus `license-file` from its manifest."""
+    root = Path(pkg["manifest_path"]).parent
+    files = sorted(f for f in root.iterdir() if f.is_file() and LICENSE_FILE.match(f.name))
+    extra = pkg.get("license_file")
+    if extra and (root / extra).is_file() and (root / extra) not in files:
+        files.append(root / extra)
+    # AUTHORS alone is not a license.
+    if all(f.name.upper().startswith("AUTHORS") for f in files):
+        return []
+    return files
+
+
+def read_text(path: Path) -> str:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return "\n".join(line.rstrip() for line in text.strip("\n").splitlines())
 
 
 def load_metadata(args) -> dict:
@@ -80,12 +108,34 @@ def main() -> int:
         "",
         "hdz itself is licensed under the GNU General Public License v3.0 or later (see LICENSE).",
         "It is built from the following third-party Rust crates (from crates.io unless noted).",
-        "Each crate's license text is part of its source package; see the repository link.",
+        "The license and notice files of all of them follow after the list.",
         f"Target: {args.target or 'all platforms'}",
         "",
     ]
     if vendored_libusb:
         out += [LIBUSB_NOTE]
+    # Full texts, deduplicated: text hash -> (text, ["crate version: file", ...]).
+    texts, missing = {}, []
+    for p in third_party:
+        files = license_files(p)
+        if not files:
+            missing.append(f"{p['name']} {p['version']}")
+        for f in files:
+            text = read_text(f)
+            key = hashlib.sha256(text.encode()).hexdigest()
+            texts.setdefault(key, (text, []))[1].append(f"{p['name']} {p['version']} ({f.name})")
+    libusb_copying = None
+    if vendored_libusb:
+        pkg = next(packages[p] for p in seen if packages[p]["name"] == "libusb1-sys")
+        path = Path(pkg["manifest_path"]).parent / "libusb" / "COPYING"
+        if not path.is_file():
+            missing.append(f"libusb (expected {path})")
+        else:
+            libusb_copying = read_text(path)
+    if missing:
+        print("error: no license file found for: " + ", ".join(missing), file=sys.stderr)
+        return 1
+
     w_name = max(len(p["name"]) for p in third_party)
     w_ver = max(len(p["version"]) for p in third_party)
     w_lic = max(len(p.get("license") or "") for p in third_party)
@@ -93,6 +143,12 @@ def main() -> int:
         lic = p.get("license") or (f"see {p['license_file']}" if p.get("license_file") else "UNKNOWN")
         repo = p.get("repository") or f"https://crates.io/crates/{p['name']}"
         out.append(f"{p['name']:<{w_name}}  {p['version']:<{w_ver}}  {lic:<{w_lic}}  {repo}".rstrip())
+    rule = "=" * 78
+    out += ["", "", "License texts", "=============", ""]
+    if libusb_copying:
+        out += [rule, "libusb (vendored by libusb1-sys): libusb/COPYING", rule, "", libusb_copying, ""]
+    for text, owners in sorted(texts.values(), key=lambda t: t[1][0]):
+        out += [rule, "Used by:"] + [f"  {o}" for o in owners] + [rule, "", text, ""]
     text = "\n".join(out) + "\n"
 
     if args.output:
