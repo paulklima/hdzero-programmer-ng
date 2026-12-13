@@ -391,7 +391,7 @@ fn probe_cmd(verbose: bool, args: &ProbeArgs, timings: &mut Timings) -> anyhow::
 }
 
 /// How long to poll for written monitor settings to show up in the read registers.
-const READBACK_TIMEOUT: Duration = Duration::from_secs(3);
+const READBACK_TIMEOUT: Duration = Duration::from_secs(6);
 
 fn print_settings(s: &Settings) {
     for f in Field::ALL {

@@ -171,8 +171,10 @@ Monitor behaviour seen on hardware:
   brightness, contrast, saturation and OSD (cell count 1, warning 28). So with the heartbeat
   running, the Monitor appears to use all write registers `0x14..=0x1A`, unwritten ones as 0. This
   is why upstream writes back all seven values on connect; `hdz` now does the same.
-- A written value was not visible in the read registers 0.3 s later, but was in the next run
-  (seconds later). The exact delay is still to be measured (`hdz monitor` logs it).
+- Written values reach the read registers after about **2.6 s** (measured with the heartbeat
+  running and polling every 100 ms).
+- Settings written over USB **persist**: they read back unchanged after the session ends and
+  after a power cycle. A plain read (no heartbeat, no writes) changes nothing.
 
 HDZero Monitor: device `0x65`, `write_I2C(dev, reg, byte)` = START, OUT `CA reg byte`, STOP.
 Reads use the register addresses from `docs/ANALYSIS.md` section 3.
