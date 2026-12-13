@@ -10,6 +10,7 @@ use anyhow::{bail, Context};
 use ch341::{usb::UsbTransport, usb_nusb::NusbTransport, Ch341, Transport};
 use clap::{Args, Parser, Subcommand};
 use hdzero_core::monitor::{self, Field, Monitor, Settings};
+use hdzero_core::monitor_fw::{self, MonitorFirmware};
 use hdzero_core::{flash, flash_name, select_flash, Detected, FlashSelect, ProbeReport};
 use hdzero_core::{vtx, zipfile};
 use runlog::{errln, out};
@@ -123,6 +124,27 @@ enum Cmd {
         #[command(flatten)]
         probe: ProbeArgs,
     },
+    /// Write Monitor firmware (HDZero_Monitor.bin; dry run unless --write). Only 64 KiB blocks
+    /// that differ are rewritten; the regions read for that are saved as a backup first.
+    FlashMonitor {
+        /// HDZero_Monitor.bin from a release, or a backup written by this command (restore)
+        file: PathBuf,
+
+        /// Really write. Without it, only compare and show what would happen.
+        #[arg(long)]
+        write: bool,
+
+        /// Rewrite every block the images cover, even identical ones (like upstream)
+        #[arg(long)]
+        all_blocks: bool,
+
+        /// Directory for the automatic backup
+        #[arg(short, long, default_value = DEFAULT_OUT)]
+        out: PathBuf,
+
+        #[command(flatten)]
+        probe: ProbeArgs,
+    },
     /// Monitor settings over I2C: without options read them; with options change only those
     Monitor {
         #[command(flatten)]
@@ -227,6 +249,7 @@ impl Cmd {
             Cmd::Dump { .. } => "dump",
             Cmd::Monitor { .. } => "monitor",
             Cmd::FlashVtx { .. } => "flash-vtx",
+            Cmd::FlashMonitor { .. } => "flash-monitor",
         }
     }
 }
@@ -368,6 +391,21 @@ fn main() -> ExitCode {
                 force,
                 out,
             },
+            &mut timings,
+        ),
+        Cmd::FlashMonitor {
+            file,
+            write,
+            all_blocks,
+            out,
+            probe,
+        } => flash_monitor_cmd(
+            cli.verbose,
+            &probe,
+            &file,
+            write,
+            all_blocks,
+            &out,
             &mut timings,
         ),
         Cmd::Monitor { probe, set, hold } => monitor_cmd(
@@ -943,6 +981,184 @@ fn flash_vtx_cmd(
     );
     out!(
         "restore the old firmware with: hdz flash-vtx {} --write",
+        backup_path.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn flash_monitor_cmd(
+    verbose: bool,
+    args: &ProbeArgs,
+    file: &std::path::Path,
+    write: bool,
+    all_blocks: bool,
+    out_dir: &std::path::Path,
+    timings: &mut Timings,
+) -> anyhow::Result<ExitCode> {
+    let data = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let fw =
+        MonitorFirmware::parse(&data).with_context(|| format!("parsing {}", file.display()))?;
+    out!("file: {} ({} bytes)", file.display(), data.len());
+    for (i, part) in fw.parts.iter().enumerate() {
+        out!(
+            "  chip {i} {:<6} {:>8} bytes  CRC32 {:08X}",
+            monitor_fw::PART_NAMES[i],
+            part.len(),
+            crc32fast::hash(part)
+        );
+    }
+
+    let mut dev = timings.time("open CH341", None, || open(verbose))?;
+    let report = timings.time("probe", None, || detect(&mut dev, args))?;
+    print_report(&report);
+    if report.detected != Detected::Monitor {
+        bail!("no HDZero Monitor detected (is it powered by its own supply?)");
+    }
+    dev.set_trace(false);
+
+    // Read every region the update covers and find the blocks that differ.
+    struct Plan {
+        chip: FlashSelect,
+        wanted: Vec<u8>,
+        current: Vec<u8>,
+        blocks: Vec<usize>,
+    }
+    let mut plans = Vec::new();
+    for (i, part) in fw.parts.iter().enumerate() {
+        let chip = FlashSelect::CHIPS[i];
+        if part.is_empty() {
+            out!("chip {i}: empty image, skipped");
+            plans.push(Plan {
+                chip,
+                wanted: vec![],
+                current: vec![],
+                blocks: vec![],
+            });
+            continue;
+        }
+        let wanted = monitor_fw::wanted_region(part);
+        let capacity = flash::capacity_from_jedec(report.ids[i])
+            .with_context(|| format!("chip {i}: unknown flash 0x{:06X}", report.ids[i]))?;
+        if wanted.len() > capacity {
+            bail!(
+                "chip {i}: image needs {} but the flash holds {}",
+                human(wanted.len()),
+                human(capacity)
+            );
+        }
+        select_flash(&mut dev, chip)?;
+        let current = timings.time(&format!("chip {i} read"), Some(wanted.len()), || {
+            read_with_progress(&mut dev, &format!("chip {i} reading"), wanted.len())
+        })?;
+        let blocks = if all_blocks {
+            (0..wanted.len() / flash::BLOCK_SIZE).collect()
+        } else {
+            flash::changed_blocks(&current, &wanted)
+        };
+        out!(
+            "chip {i} {:<6}: {} of {} blocks to rewrite{}",
+            monitor_fw::PART_NAMES[i],
+            blocks.len(),
+            wanted.len() / flash::BLOCK_SIZE,
+            if blocks.is_empty() {
+                " (identical)".to_string()
+            } else {
+                format!(
+                    " ({})",
+                    blocks
+                        .iter()
+                        .take(8)
+                        .map(|b| format!("0x{:06X}", b * flash::BLOCK_SIZE))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                        + if blocks.len() > 8 { ", ..." } else { "" }
+                )
+            }
+        );
+        plans.push(Plan {
+            chip,
+            wanted,
+            current,
+            blocks,
+        });
+    }
+    select_flash(&mut dev, FlashSelect::Release)?;
+
+    let total_blocks: usize = plans.iter().map(|p| p.blocks.len()).sum();
+    if total_blocks == 0 {
+        out!("the Monitor already has exactly this firmware; nothing to do");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !write {
+        out!(
+            "dry run: nothing was written. Add --write to rewrite {total_blocks} block(s) \
+             ({}).",
+            human(total_blocks * flash::BLOCK_SIZE)
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Backup of everything that will be touched, in the release file format (restorable).
+    // First re-read one block per chip: a cheap check that the reads are reliable.
+    for (i, p) in plans.iter().enumerate() {
+        if p.current.is_empty() {
+            continue;
+        }
+        select_flash(&mut dev, p.chip)?;
+        let mut again = vec![0u8; flash::BLOCK_SIZE.min(p.current.len())];
+        flash::read(&mut dev, 0, &mut again, |_| {})?;
+        if again[..] != p.current[..again.len()] {
+            bail!("chip {i}: two reads differ; not writing (check power and cable)");
+        }
+    }
+    select_flash(&mut dev, FlashSelect::Release)?;
+    runlog::ensure_dir(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
+    let (y, mo, d, h, mi, s) = runlog::utc_now();
+    let backup_path = out_dir.join(format!(
+        "monitor-backup-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.bin"
+    ));
+    let backup =
+        MonitorFirmware::from_regions([&plans[0].current, &plans[1].current, &plans[2].current]);
+    fs::write(&backup_path, backup.to_bytes())
+        .with_context(|| format!("writing {}", backup_path.display()))?;
+    runlog::give_to_sudo_user(&backup_path);
+    out!("backup: {}", backup_path.display());
+
+    out!("writing; do not unplug or power off the Monitor ...");
+    for (i, p) in plans.iter().enumerate() {
+        if p.blocks.is_empty() {
+            continue;
+        }
+        let label = format!("chip {i} write+verify");
+        let start = Instant::now();
+        let mut last: Option<Instant> = None;
+        let result = timings.time(&label, Some(p.blocks.len() * flash::BLOCK_SIZE), || {
+            let r = monitor_fw::write_chip(&mut dev, p.chip, &p.wanted, &p.blocks, |d, t| {
+                if d == t || last.is_none_or(|l| l.elapsed() >= Duration::from_millis(250)) {
+                    last = Some(Instant::now());
+                    eprint!(
+                        "\r{label}: {:5.1}%  {:.0}s   ",
+                        d as f64 * 100.0 / t.max(1) as f64,
+                        start.elapsed().as_secs_f64()
+                    );
+                    let _ = std::io::stderr().flush();
+                }
+            });
+            eprintln!();
+            Ok(r?)
+        });
+        if let Err(e) = result {
+            errln!(
+                "FAILED on chip {i}: {e:#}\nDon't power-cycle the Monitor yet: retry the same \
+                 command, or restore the backup with:\n  hdz flash-monitor {} --write",
+                backup_path.display()
+            );
+            return Ok(ExitCode::FAILURE);
+        }
+    }
+    out!("done: Monitor firmware written and verified. Power-cycle the Monitor.");
+    out!(
+        "restore the old firmware with: hdz flash-monitor {} --write",
         backup_path.display()
     );
     Ok(ExitCode::SUCCESS)

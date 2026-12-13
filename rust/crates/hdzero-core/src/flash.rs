@@ -218,6 +218,45 @@ pub fn compare(base: usize, expected: &[u8], got: &[u8]) -> Result<(), FlashErro
     Ok(())
 }
 
+/// Indexes of the 64 KiB blocks where `current` and `wanted` differ (both block-aligned length).
+pub fn changed_blocks(current: &[u8], wanted: &[u8]) -> Vec<usize> {
+    assert_eq!(current.len(), wanted.len());
+    current
+        .chunks(BLOCK_SIZE)
+        .zip(wanted.chunks(BLOCK_SIZE))
+        .enumerate()
+        .filter(|(_, (c, w))| c != w)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Erase, program and verify the given 64 KiB blocks of `wanted` (a region starting at 0).
+/// `progress(bytes_done, bytes_total)` counts erase+program+verify per block as one unit.
+pub fn rewrite_blocks<T: Transport>(
+    dev: &mut Ch341<T>,
+    wanted: &[u8],
+    blocks: &[usize],
+    mut progress: impl FnMut(usize, usize),
+) -> Result<(), FlashError> {
+    let total = blocks.len() * BLOCK_SIZE;
+    for (n, &b) in blocks.iter().enumerate() {
+        let start = b * BLOCK_SIZE;
+        let end = (start + BLOCK_SIZE).min(wanted.len());
+        let data = &wanted[start..end];
+        let base = n * BLOCK_SIZE;
+        erase_block64(dev, start as u32)?;
+        // Program counts as 2/3 of a block, verify as 1/3 (verify reads are slower per byte).
+        program(dev, start as u32, data, |d| {
+            progress(base + d * 2 / 3, total)
+        })?;
+        verify(dev, start as u32, data, |d| {
+            progress(base + BLOCK_SIZE * 2 / 3 + d / 3, total)
+        })?;
+    }
+    progress(total, total);
+    Ok(())
+}
+
 /// A simulated SPI NOR flash behind the CH341 protocol, for tests.
 #[cfg(test)]
 pub(crate) mod sim {
@@ -374,6 +413,28 @@ mod tests {
         assert_eq!(&sim.mem[..1000], &data[..]);
         assert_eq!(sim.mem[1000], 0xFF);
         assert!(!sim.log.iter().any(|l| l.contains("without WEL")));
+    }
+
+    #[test]
+    fn rewrite_only_changed_blocks() {
+        let mut sim = SimFlash::new(4 * BLOCK_SIZE, 0xEF4018);
+        sim.mem[..].fill(0x11);
+        let mut wanted = vec![0x11; 4 * BLOCK_SIZE];
+        wanted[BLOCK_SIZE + 5] = 0x22; // block 1 differs
+        wanted[3 * BLOCK_SIZE..].fill(0xFF); // block 3 must become erased
+        let blocks = changed_blocks(&sim.mem, &wanted);
+        assert_eq!(blocks, vec![1, 3]);
+        let mut dev = Ch341::new(sim);
+        let mut last = 0;
+        rewrite_blocks(&mut dev, &wanted, &blocks, |d, t| {
+            assert!(d >= last && d <= t);
+            last = d;
+        })
+        .unwrap();
+        let sim = dev.into_inner();
+        assert_eq!(sim.mem, wanted);
+        let erases: Vec<_> = sim.log.iter().filter(|l| l.starts_with("erase")).collect();
+        assert_eq!(erases, vec!["erase 65536 @010000", "erase 65536 @030000"]);
     }
 
     #[test]

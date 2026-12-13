@@ -2,6 +2,7 @@
 
 pub mod flash;
 pub mod monitor;
+pub mod monitor_fw;
 pub mod vtx;
 pub mod zipfile;
 

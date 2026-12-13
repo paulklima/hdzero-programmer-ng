@@ -209,3 +209,20 @@ CH341A shifts SPI at roughly 1 MHz. Consequence: 16 MiB takes ~2 min 17 s to rea
 the software does. Monitor updates should back up and verify only the regions they rewrite, and
 skip blocks that are already identical.
 
+## Monitor firmware file and flash contents (checked 2026-12-13)
+
+`HDZero_Monitor.bin` = `01 00` + three u32 LE sizes + DM5680, FPGA and 8339 images. v1.0.0:
+57,084 / 907,418 / 7,306,038 bytes; v1.2.1: 63,247 / 907,418 / 7,306,038 (8339 image unchanged
+between them). On a running Monitor nothing lies beyond the images (all `0xFF`). Chip 2 contains
+a FAT filesystem; the 132 bytes that differ from the release image (0x55E218–0x563C04, blocks
+0x550000 and 0x560000) are directory entries and data of files the Monitor writes at runtime
+(`…WS_Calibration.bin`, apparently DM5680 dashcam-SDK leftovers).
+
+## Monitor firmware write (verified on hardware, 2026-12-13)
+
+`hdz flash-monitor` v1.0.0 → v1.2.1 asset (the Monitor menu then shows 1.2.2; the firmware's own
+version is one ahead of the release tag). Dry run and write both found 17 blocks to rewrite
+(chip 0: 1, chip 1: 14, chip 2: 2 FAT blocks). Comparison read 68 s (8.3 MB), write + verify 27 s,
+total 96 s. FPGA version register `0xFF`: `0x1E` → `0x2C`. Monitor settings survived. The backup
+equals the official v1.0.0 file apart from the 132 runtime bytes on chip 2.
+
