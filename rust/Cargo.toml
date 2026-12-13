@@ -5,7 +5,7 @@ members = ["crates/ch341", "crates/hdzero-core", "crates/hdz-cli"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 publish = false
 repository = "https://github.com/paulklima/hdzero-programmer-ng"
 
@@ -15,3 +15,5 @@ clap = { version = "4", features = ["derive"] }
 # "vendored" builds libusb from source, so release binaries don't need libusb installed.
 rusb = { version = "0.9", features = ["vendored"] }
 thiserror = "2"
+# Pure-Rust USB with queued (async) transfers; no libusb needed.
+nusb = "0.2"

@@ -6,6 +6,8 @@
 pub mod protocol;
 #[cfg(feature = "rusb")]
 pub mod usb;
+#[cfg(feature = "nusb")]
+pub mod usb_nusb;
 
 use protocol::*;
 
@@ -56,6 +58,19 @@ pub trait Transport {
 }
 
 /// Fill `buf` by calling `read` with packet-sized buffers until it is full.
+/// Lets callers pick a backend at runtime (`Ch341<Box<dyn Transport>>`).
+impl<T: Transport + ?Sized> Transport for Box<T> {
+    fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
+        (**self).write(data)
+    }
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        (**self).read(buf)
+    }
+    fn write_read(&mut self, out: &[u8], inbuf: &mut [u8]) -> Result<(), Error> {
+        (**self).write_read(out, inbuf)
+    }
+}
+
 pub fn fill_from(
     mut read: impl FnMut(&mut [u8]) -> Result<usize, Error>,
     buf: &mut [u8],
